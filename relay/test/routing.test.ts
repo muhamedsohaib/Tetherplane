@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, rmdir, mkdir } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import type {
@@ -212,6 +215,9 @@ function resultMessage(
   request: RelayToDeviceMessage,
   result: ResultEnvelope,
 ) {
+  if (request.type !== "invoke") {
+    throw new Error("resultMessage needs an invoke request");
+  }
   return {
     type: "result" as const,
     routeId: request.routeId,

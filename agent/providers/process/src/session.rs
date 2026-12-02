@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 use tether_core::{CapabilityError, ErrorCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -14,6 +14,17 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use crate::output::OutputBuffer;
+
+/// Post-exit output drain bound. A pipe held open by a reparented
+/// survivor (or a `ConPTY` output pipe that breaks instead of EOF)
+/// must never wedge termination: captured output is already in the
+/// buffers.
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Descendant kill waves: one from the initial snapshot plus one
+/// re-verified wave for processes spawned during the first wave.
+const DESCENDANT_KILL_WAVES: usize = 2;
+/// Settle delay between descendant kill waves.
+const DESCENDANT_WAVE_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy)]
 struct TerminalExit {
@@ -206,11 +217,16 @@ impl ProcessSession {
             ProcessBackend::Piped(child) => {
                 child.lock().await.stdin.take();
             }
-            ProcessBackend::Pty { writer, .. } => {
-                writer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
+            ProcessBackend::Pty { .. } => {
+                // Graceful PTY close tears down the whole terminal, not
+                // just the input pipe. Dropping the writer alone only
+                // works on Unix (portable-pty injects EOF on drop); on
+                // Windows/ConPTY the writer is a bare pipe and the child
+                // never notices. Dropping the master delivers the
+                // platform session-teardown signal (SIGHUP on Unix,
+                // ClosePseudoConsole on Windows), matching what closing
+                // a terminal window does. Idempotent with close_pty_io.
+                self.close_pty_io();
             }
         }
     }
@@ -415,39 +431,67 @@ impl ProcessSession {
             std::mem::take(&mut *readers)
         };
 
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    return Err(provider_error("failed reading process output", "", &error));
-                }
-                Err(error) => {
-                    return Err(CapabilityError {
-                        code: ErrorCode::ProviderFailure,
-                        message: format!("process output task failed: {error}"),
-                        recovery_hint: None,
-                        details: serde_json::json!({}),
-                    });
-                }
-            }
-        }
+        drain_readers(handles).await;
         Ok(())
     }
 }
 
-fn kill_descendants(root_pid: u32) {
-    let system = System::new_all();
-    let root = Pid::from_u32(root_pid);
-    let mut descendants: Vec<(usize, Pid)> = system
-        .processes()
-        .keys()
-        .filter_map(|pid| descendant_depth(&system, *pid, root).map(|depth| (depth, *pid)))
-        .collect();
-    descendants.sort_by_key(|item| std::cmp::Reverse(item.0));
+async fn drain_readers(handles: Vec<JoinHandle<io::Result<()>>>) {
+    // Both output streams share one post-exit deadline. A surviving pipe
+    // holder cannot multiply the budget by the number of readers.
+    let deadline = time::Instant::now() + READER_DRAIN_TIMEOUT;
+    for mut handle in handles {
+        if time::timeout_at(deadline, &mut handle).await.is_err() {
+            handle.abort();
+        }
+    }
+}
 
-    for (_, pid) in descendants {
-        if let Some(process) = system.process(pid) {
-            let _ = process.kill();
+#[cfg(test)]
+mod drain_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn two_blocked_readers_share_one_drain_budget() {
+        let handles = vec![
+            tokio::spawn(std::future::pending::<io::Result<()>>()),
+            tokio::spawn(std::future::pending::<io::Result<()>>()),
+        ];
+        tokio::time::timeout(Duration::from_millis(1_500), drain_readers(handles))
+            .await
+            .expect("two blocked readers must not consume two separate one-second budgets");
+    }
+}
+
+fn kill_descendants(root_pid: u32) {
+    // Processes-only snapshots: System::new_all refreshes disks, users,
+    // networks and CPU as well, which stalls termination for seconds on
+    // loaded Windows hosts. Parent linkage needs process enumeration
+    // only. Each wave re-snapshots so kills are verified against fresh
+    // parentage (a pid that no longer resolves as our descendant is
+    // left alone, narrowing the pid-reuse window to microseconds).
+    for wave in 0..DESCENDANT_KILL_WAVES {
+        if wave > 0 {
+            std::thread::sleep(DESCENDANT_WAVE_DELAY);
+        }
+        let system = System::new_with_specifics(
+            RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().without_tasks()),
+        );
+        let root = Pid::from_u32(root_pid);
+        let mut descendants: Vec<(usize, Pid)> = system
+            .processes()
+            .keys()
+            .filter_map(|pid| descendant_depth(&system, *pid, root).map(|depth| (depth, *pid)))
+            .collect();
+        if descendants.is_empty() {
+            return;
+        }
+        descendants.sort_by_key(|item| std::cmp::Reverse(item.0));
+
+        for (_, pid) in descendants {
+            if let Some(process) = system.process(pid) {
+                let _ = process.kill();
+            }
         }
     }
 }

@@ -213,3 +213,141 @@ fn audit_job_lineage_is_filterable_and_principal_scoped() {
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn audit_corruption_preserves_scoped_records_and_reports_integrity_gap() {
+    let root = unique_root();
+    let state_dir = root.join("state");
+    let first = write_profile(
+        &root,
+        "model:fixture-first",
+        &["device.status", "audit.read"],
+    );
+    let second = write_profile(
+        &root,
+        "model:fixture-second",
+        &["device.status", "audit.read"],
+    );
+    let before_id = "00000000-0000-4000-8000-000000000231";
+    let after_id = "00000000-0000-4000-8000-000000000232";
+    let other_id = "00000000-0000-4000-8000-000000000233";
+    let run_status = |profile: &Path, id: &str| {
+        let response = rpc(
+            profile,
+            &state_dir,
+            &invocation(id, "device.status", json!({}), None),
+        );
+        assert_eq!(response["status"], "success");
+    };
+    run_status(&first, before_id);
+    run_status(&second, other_id);
+    let log = state_dir.join("audit").join("events.jsonl");
+    // Entirely synthetic damage; no identifiable principal can be trusted
+    // from an invalid record. Include invalid UTF-8 and a torn final line.
+    let damage = b"{\"private\":\"OTHER-PRINCIPAL-PRIVATE-FIXTURE\"}\xff\n{\"private\":\"TORN-PRIVATE-FIXTURE";
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    file.write_all(&vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.write_all(damage).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let original = std::fs::read(&log).unwrap();
+
+    // A subsequent append must not consume or concatenate the torn line.
+    run_status(&first, after_id);
+    let raw = std::fs::read(&log).unwrap();
+    assert!(
+        raw.starts_with(&original),
+        "original evidence bytes must be preserved"
+    );
+    assert_eq!(
+        raw[original.len()],
+        b'\n',
+        "torn record must be separated from the new record"
+    );
+
+    let response = rpc(
+        &first,
+        &state_dir,
+        &invocation(
+            "00000000-0000-4000-8000-000000000234",
+            "audit.read",
+            json!({"limit": 20}),
+            None,
+        ),
+    );
+    assert_eq!(response["status"], "success");
+    assert_eq!(response["data"]["complete"], false);
+    assert_ne!(response["verification"], "verified");
+    let events = response["data"]["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event["principal_id"] == "model:fixture-first")
+    );
+    assert!(events.iter().any(|event| event["request_id"] == before_id));
+    assert!(events.iter().any(|event| event["request_id"] == after_id));
+    assert!(!events.iter().any(|event| event["request_id"] == other_id));
+    let encoded = response.to_string();
+    for forbidden in [
+        "OTHER-PRINCIPAL-PRIVATE-FIXTURE",
+        "TORN-PRIVATE-FIXTURE",
+        "raw_excerpt",
+        "byte_offset",
+    ] {
+        assert!(
+            !encoded.contains(forbidden),
+            "corrupt record diagnostics must not disclose raw data"
+        );
+    }
+    let limited = rpc(
+        &first,
+        &state_dir,
+        &invocation(
+            "00000000-0000-4000-8000-000000000235",
+            "audit.read",
+            json!({"limit": 1}),
+            None,
+        ),
+    );
+    assert_eq!(limited["data"]["complete"], false);
+    assert_eq!(limited["data"]["events"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn audit_intact_log_reports_complete_without_raw_diagnostics() {
+    let root = unique_root();
+    let state_dir = root.join("state");
+    let profile = write_profile(
+        &root,
+        "model:fixture-clean",
+        &["device.status", "audit.read"],
+    );
+    let response = rpc(
+        &profile,
+        &state_dir,
+        &invocation(
+            "00000000-0000-4000-8000-000000000236",
+            "device.status",
+            json!({}),
+            None,
+        ),
+    );
+    assert_eq!(response["status"], "success");
+    let read = rpc(
+        &profile,
+        &state_dir,
+        &invocation(
+            "00000000-0000-4000-8000-000000000237",
+            "audit.read",
+            json!({"limit": 20}),
+            None,
+        ),
+    );
+    assert_eq!(read["status"], "success");
+    assert_eq!(read["data"]["complete"], true);
+    assert_eq!(read["verification"], "verified");
+    assert_eq!(read["data"]["events"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}

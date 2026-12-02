@@ -19,7 +19,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 use tether_core::{
     CapabilityError, CapabilityProvider, ErrorCode, HandleRegistry, InvocationEnvelope,
-    ProviderResult, VerificationStatus,
+    LocalPolicyBroker, ProviderResult, VerificationStatus,
 };
 
 use session::SearchSession;
@@ -28,9 +28,30 @@ const QUEUE_CAPACITY: usize = 128;
 const DEFAULT_MAX_RESULTS: usize = 100;
 const DEFAULT_READ_ITEMS: usize = 64;
 
+/// Policy context carried into workers and reads so traversal and
+/// disclosure re-evaluate current synchronized rules, not start-time ones.
+#[derive(Clone)]
+struct SearchAuthorizer {
+    broker: Arc<LocalPolicyBroker>,
+    principal_id: Option<String>,
+    device_id: Option<String>,
+}
+
+impl SearchAuthorizer {
+    fn allowed(&self, path: &std::path::Path) -> bool {
+        self.broker.filesystem_candidate_allowed(
+            self.principal_id.as_deref(),
+            self.device_id.as_deref(),
+            path,
+            false,
+        )
+    }
+}
+
 pub struct SearchProvider {
     sessions: HandleRegistry<Arc<SearchSession>>,
     handles: Mutex<BTreeSet<String>>,
+    policy: Option<Arc<LocalPolicyBroker>>,
 }
 
 impl SearchProvider {
@@ -39,10 +60,37 @@ impl SearchProvider {
         Self {
             sessions: HandleRegistry::new(),
             handles: Mutex::new(BTreeSet::new()),
+            policy: None,
         }
     }
 
-    fn start(&self, arguments: &Value) -> Result<Value, CapabilityError> {
+    #[must_use]
+    pub fn with_policy(policy: Arc<LocalPolicyBroker>) -> Self {
+        Self {
+            sessions: HandleRegistry::new(),
+            handles: Mutex::new(BTreeSet::new()),
+            policy: Some(policy),
+        }
+    }
+
+    fn authorizer(
+        &self,
+        principal_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Option<SearchAuthorizer> {
+        self.policy.as_ref().map(|broker| SearchAuthorizer {
+            broker: Arc::clone(broker),
+            principal_id: principal_id.map(str::to_owned),
+            device_id: device_id.map(str::to_owned),
+        })
+    }
+
+    fn start(
+        &self,
+        arguments: &Value,
+        principal_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<Value, CapabilityError> {
         let root = path_argument(arguments, "root")?;
         if !root.is_dir() {
             return Err(invalid_arguments("root must be an existing directory"));
@@ -59,12 +107,20 @@ impl SearchProvider {
         }
 
         let matcher = TextMatcher::new(query, use_regex, case_sensitive)?;
+        let authorizer = self.authorizer(principal_id, device_id);
+        let started_revision = self
+            .policy
+            .as_ref()
+            .and_then(|broker| broker.synchronized_policy())
+            .map(|policy| policy.revision);
+        let session_root = root.clone();
         let spec = match scope {
             "filename" => SearchWorkerSpec::Filename(FilenameSearchSpec {
                 root,
                 matcher,
                 include_hidden,
                 max_results,
+                authorizer: authorizer.clone(),
             }),
             "content" => SearchWorkerSpec::Content(ContentSearchSpec {
                 root,
@@ -73,6 +129,7 @@ impl SearchProvider {
                 max_results,
                 globs: glob_set_argument(arguments)?,
                 context_lines: usize_argument(arguments, "context_lines", 0)?,
+                authorizer: authorizer.clone(),
             }),
             _ => {
                 return Err(CapabilityError {
@@ -85,7 +142,14 @@ impl SearchProvider {
         };
 
         let (sender, receiver) = sync_channel(QUEUE_CAPACITY);
-        let session = Arc::new(SearchSession::new(sender, receiver, QUEUE_CAPACITY));
+        let session = Arc::new(SearchSession::new(
+            sender,
+            receiver,
+            QUEUE_CAPACITY,
+            session_root,
+            started_revision,
+            principal_id.map(str::to_owned),
+        ));
         let handle = self.sessions.insert("search", Arc::clone(&session));
         self.handles
             .lock()
@@ -118,7 +182,12 @@ impl SearchProvider {
         }))
     }
 
-    fn read(&self, arguments: &Value) -> Result<Value, CapabilityError> {
+    fn read(
+        &self,
+        arguments: &Value,
+        principal_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<Value, CapabilityError> {
         let handle = string_argument(arguments, "handle")?;
         let max_items = usize_argument(arguments, "max_items", DEFAULT_READ_ITEMS)?;
         if max_items == 0 {
@@ -126,7 +195,42 @@ impl SearchProvider {
         }
 
         let session = self.sessions.with(handle, Arc::clone)?;
-        let (matches, done) = session.read_unseen(max_items);
+        if !session_owned_by(&session, principal_id) {
+            return Err(permission_denied(
+                "search session belongs to a different identity",
+                handle,
+            ));
+        }
+        // Revocation binds queued results: the session root and every
+        // disclosed match are re-authorized against current policy. A
+        // root that is no longer authorized cancels the session and no
+        // queued match is returned.
+        let authorizer = self.authorizer(principal_id, device_id);
+        if let Some(auth) = &authorizer
+            && !auth.allowed(session.root())
+        {
+            session.cancel();
+            return Err(CapabilityError {
+                code: ErrorCode::PermissionDenied,
+                message: "search session root is no longer authorized under current policy".into(),
+                recovery_hint: Some(
+                    "Start a new search inside a currently granted directory.".into(),
+                ),
+                details: json!({ "handle": handle }),
+            });
+        }
+        let (raw_matches, done) = session.read_unseen(max_items);
+        let matches: Vec<Value> = match &authorizer {
+            None => raw_matches,
+            Some(auth) => raw_matches
+                .into_iter()
+                .filter(|item| {
+                    item.get("path")
+                        .and_then(Value::as_str)
+                        .is_none_or(|path| auth.allowed(std::path::Path::new(path)))
+                })
+                .collect(),
+        };
 
         Ok(json!({
             "handle": handle,
@@ -136,14 +240,28 @@ impl SearchProvider {
         }))
     }
 
-    fn stop(&self, arguments: &Value) -> Result<Value, CapabilityError> {
+    fn stop(
+        &self,
+        arguments: &Value,
+        principal_id: Option<&str>,
+    ) -> Result<Value, CapabilityError> {
         let handle = string_argument(arguments, "handle")?;
         let session = self.sessions.with(handle, Arc::clone)?;
+        if !session_owned_by(&session, principal_id) {
+            return Err(permission_denied(
+                "search session belongs to a different identity",
+                handle,
+            ));
+        }
         session.cancel();
         Ok(session_metadata(handle, &session))
     }
 
-    fn list(&self) -> Result<Value, CapabilityError> {
+    fn list(
+        &self,
+        principal_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<Value, CapabilityError> {
         let handles: Vec<String> = self
             .handles
             .lock()
@@ -152,9 +270,20 @@ impl SearchProvider {
             .cloned()
             .collect();
 
+        let authorizer = self.authorizer(principal_id, device_id);
         let mut sessions = Vec::with_capacity(handles.len());
         for handle in handles {
             let session = self.sessions.with(&handle, Arc::clone)?;
+            // Metadata is disclosed only to the initiating identity and
+            // only while the session root remains authorized.
+            if !session_owned_by(&session, principal_id) {
+                continue;
+            }
+            if let Some(auth) = &authorizer
+                && !auth.allowed(session.root())
+            {
+                continue;
+            }
             sessions.push(session_metadata(&handle, &session));
         }
 
@@ -184,10 +313,21 @@ impl CapabilityProvider for SearchProvider {
             .ok_or_else(|| invalid_arguments("capability must use the search namespace"))?;
 
         let data = match operation {
-            "start" => self.start(&invocation.arguments)?,
-            "read" => self.read(&invocation.arguments)?,
-            "stop" => self.stop(&invocation.arguments)?,
-            "list" => self.list()?,
+            "start" => self.start(
+                &invocation.arguments,
+                invocation.principal_id.as_deref(),
+                invocation.device_id.as_deref(),
+            )?,
+            "read" => self.read(
+                &invocation.arguments,
+                invocation.principal_id.as_deref(),
+                invocation.device_id.as_deref(),
+            )?,
+            "stop" => self.stop(&invocation.arguments, invocation.principal_id.as_deref())?,
+            "list" => self.list(
+                invocation.principal_id.as_deref(),
+                invocation.device_id.as_deref(),
+            )?,
             _ => {
                 return Err(CapabilityError {
                     code: ErrorCode::CapabilityUnavailable,
@@ -216,6 +356,7 @@ struct FilenameSearchSpec {
     matcher: TextMatcher,
     include_hidden: bool,
     max_results: usize,
+    authorizer: Option<SearchAuthorizer>,
 }
 
 struct ContentSearchSpec {
@@ -225,6 +366,7 @@ struct ContentSearchSpec {
     max_results: usize,
     globs: Option<GlobSet>,
     context_lines: usize,
+    authorizer: Option<SearchAuthorizer>,
 }
 
 enum TextMatcher {
@@ -291,6 +433,15 @@ fn run_filename_search(session: &SearchSession, spec: &FilenameSearchSpec) {
         if !file_type.is_file() {
             continue;
         }
+        if let Some(auth) = &spec.authorizer {
+            if !auth.allowed(&spec.root) {
+                session.cancel();
+                return;
+            }
+            if !auth.allowed(entry.path()) {
+                continue;
+            }
+        }
 
         let name = entry.file_name().to_string_lossy();
         if !spec.matcher.is_match(&name) {
@@ -351,6 +502,16 @@ fn run_content_search(session: &SearchSession, spec: &ContentSearchSpec) {
         {
             continue;
         }
+        // Never read content from a path current policy no longer allows.
+        if let Some(auth) = &spec.authorizer {
+            if !auth.allowed(&spec.root) {
+                session.cancel();
+                return;
+            }
+            if !auth.allowed(entry.path()) {
+                continue;
+            }
+        }
 
         let Ok(bytes) = fs::read(entry.path()) else {
             continue;
@@ -410,12 +571,31 @@ fn finish_session(session: &SearchSession) {
     }
 }
 
+fn session_owned_by(session: &SearchSession, principal_id: Option<&str>) -> bool {
+    match (session.owner_principal_id(), principal_id) {
+        (None, _) => true,
+        (Some(owner), Some(caller)) => owner == caller,
+        (Some(_), None) => false,
+    }
+}
+
+fn permission_denied(message: &str, handle: &str) -> CapabilityError {
+    CapabilityError {
+        code: ErrorCode::PermissionDenied,
+        message: message.into(),
+        recovery_hint: None,
+        details: json!({ "handle": handle }),
+    }
+}
+
 fn session_metadata(handle: &str, session: &SearchSession) -> Value {
     json!({
         "handle": handle,
         "state": session.state_name(),
         "queued": session.queued(),
         "queue_capacity": session.queue_capacity(),
+        "root": session.root().to_string_lossy(),
+        "started_policy_revision": session.started_revision(),
     })
 }
 

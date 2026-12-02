@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -395,6 +396,14 @@ impl JobProvider {
     }
 
     fn store(&self, record: &JobRecord) -> Result<(), CapabilityError> {
+        self.store_with_publish(record, |temp, target| fs::rename(temp, target))
+    }
+
+    fn store_with_publish(
+        &self,
+        record: &JobRecord,
+        publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), CapabilityError> {
         let path = self.jobs_dir.join(format!("{}.json", record.job_id));
         let temp = self.jobs_dir.join(format!(
             ".{}.{}.tmp",
@@ -403,16 +412,42 @@ impl JobProvider {
         ));
         let encoded = serde_json::to_vec_pretty(record)
             .map_err(|error| provider_failure(format!("failed to encode job record: {error}")))?;
-        fs::write(&temp, encoded)
-            .map_err(|error| provider_failure(format!("failed to write job record: {error}")))?;
-
-        if path.exists() {
-            fs::remove_file(&path).map_err(|error| {
-                provider_failure(format!("failed to replace job record: {error}"))
+        // Stage a complete record in the destination directory. Never remove
+        // the last committed record before the replacement is published.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| {
+                provider_failure(format!("failed to create temporary job record: {error}"))
             })?;
+        let staged = file.write_all(&encoded).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = staged {
+            let _ = fs::remove_file(&temp);
+            return Err(provider_failure(format!(
+                "failed to flush job record: {error}"
+            )));
         }
-        fs::rename(&temp, &path)
-            .map_err(|error| provider_failure(format!("failed to publish job record: {error}")))?;
+        // Same-directory rename replaces the destination without an explicit
+        // delete window. If publication fails, keep the committed state.
+        if let Err(error) = publish(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(provider_failure(format!(
+                "failed to publish job record: {error}"
+            )));
+        }
+        // On Unix, synchronize the directory entry too. On Windows the file
+        // was flushed above; power-loss durability of the namespace change
+        // requires platform-specific acceptance, not a stronger claim here.
+        #[cfg(unix)]
+        fs::File::open(&self.jobs_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| {
+                provider_failure(format!(
+                    "failed to sync job directory after publication: {error}"
+                ))
+            })?;
         Ok(())
     }
 }
@@ -604,5 +639,127 @@ fn provider_failure(message: String) -> CapabilityError {
         message,
         recovery_hint: None,
         details: serde_json::json!({}),
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("tether-job-persistence-{}", Uuid::new_v4()));
+            fs::create_dir(&path).expect("create isolated fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn record() -> JobRecord {
+        JobRecord {
+            job_id: format!("job_{}", Uuid::new_v4().as_simple()),
+            objective: "synthetic job".into(),
+            target_device: "fixture-device".into(),
+            creator_principal: "human:fixture".into(),
+            permitted_principals: BTreeSet::from(["human:fixture".into()]),
+            status: "active".into(),
+            latest_checkpoint: Some(JobCheckpoint {
+                checkpoint_id: "checkpoint-old".into(),
+                principal_id: "human:fixture".into(),
+                state: json!({"version": 1}),
+                created_at_unix_ms: 1,
+            }),
+            active_lease: Some(ExecutionLease {
+                lease_id: "lease-fixture".into(),
+                principal_id: "human:fixture".into(),
+                expires_at_unix_ms: 12345,
+            }),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+        }
+    }
+
+    #[test]
+    fn job_persistence_failed_publication_preserves_prior_record() {
+        let fixture = Fixture::new();
+        let provider = JobProvider::new(&fixture.0).unwrap();
+        let old = record();
+        provider.store(&old).unwrap();
+        let path = provider.jobs_dir.join(format!("{}.json", old.job_id));
+        let prior = fs::read(&path).unwrap();
+        let mut updated = old.clone();
+        updated.status = "complete".into();
+        updated.active_lease = None;
+        updated.updated_at_unix_ms = 2;
+
+        let error = provider.store_with_publish(&updated, |temp, _target| {
+            assert!(temp.is_file(), "replacement staged before publication");
+            Err(std::io::Error::other("injected publish failure"))
+        });
+        assert!(error.is_err());
+        assert_eq!(
+            fs::read(&path).expect("prior record survives publication failure"),
+            prior
+        );
+        assert_eq!(fs::read_dir(&provider.jobs_dir).unwrap().count(), 1);
+        let reopened = JobProvider::new(&fixture.0).unwrap();
+        let persisted = reopened.load(&old.job_id).unwrap();
+        assert_eq!(persisted.status, "active");
+        assert!(persisted.active_lease.is_some());
+        assert_eq!(
+            persisted.latest_checkpoint.unwrap().state,
+            json!({"version": 1})
+        );
+    }
+
+    #[test]
+    fn job_persistence_existing_record_visible_at_atomic_publish_boundary() {
+        let fixture = Fixture::new();
+        let provider = JobProvider::new(&fixture.0).unwrap();
+        let old = record();
+        provider.store(&old).unwrap();
+        let mut updated = old.clone();
+        updated.status = "complete".into();
+        updated.active_lease = None;
+        updated.updated_at_unix_ms = 2;
+        provider
+            .store_with_publish(&updated, |temp, target| {
+                let visible: JobRecord = serde_json::from_slice(&fs::read(target)?).unwrap();
+                assert_eq!(visible.status, "active");
+                let staged: JobRecord = serde_json::from_slice(&fs::read(temp)?).unwrap();
+                assert_eq!(staged.status, "complete");
+                fs::rename(temp, target)
+            })
+            .expect("atomic replacement");
+        let reopened = JobProvider::new(&fixture.0).unwrap();
+        let persisted = reopened.load(&old.job_id).unwrap();
+        assert_eq!(persisted.status, "complete");
+        assert!(persisted.active_lease.is_none());
+        assert_eq!(fs::read_dir(&provider.jobs_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn job_persistence_failed_initial_publish_leaves_no_visible_job() {
+        let fixture = Fixture::new();
+        let provider = JobProvider::new(&fixture.0).unwrap();
+        let job = record();
+        let path = provider.jobs_dir.join(format!("{}.json", job.job_id));
+        assert!(
+            provider
+                .store_with_publish(&job, |_temp, _target| {
+                    Err(std::io::Error::other("injected first publish failure"))
+                })
+                .is_err()
+        );
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&provider.jobs_dir).unwrap().count(), 0);
     }
 }

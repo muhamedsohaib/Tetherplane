@@ -17,10 +17,14 @@ $stage = Join-Path $root "package"
 $install = Join-Path $root "install"
 $state = Join-Path $root "state"
 $allow = Join-Path $root "allowed"
+$taskStore = Join-Path $root "tasks.json"
+$runStore = Join-Path $root "run.json"
+$startup = Join-Path $root "startup"
+$taskName = "Tetherplane smoke " + [guid]::NewGuid().ToString("N")
 $supervisorProcess = $null
 
 try {
-    New-Item -ItemType Directory -Force -Path $root,$allow | Out-Null
+    New-Item -ItemType Directory -Force -Path $root,$allow,$startup | Out-Null
 
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $packageScript -OutputPath $stage -SkipBuild
     if ($LASTEXITCODE -ne 0) {
@@ -109,7 +113,7 @@ try {
         $supervisorProcess = $null
     }
 
-    & $installScript -PackagePath $stage -InstallPrefix $install -StateDir $state
+    & $installScript -PackagePath $stage -InstallPrefix $install -StateDir $state -ExpectedManifestSha256 (Get-FileHash -LiteralPath $manifestPath).Hash -ScheduledTaskName $taskName -TaskStorePath $taskStore -RunRegistryPath $runStore -StartupDir $startup
     if ($LASTEXITCODE -ne 0) {
         throw "install script failed with exit code $LASTEXITCODE"
     }
@@ -136,7 +140,7 @@ try {
     $sentinel = Join-Path $state "preserve-me.txt"
     Set-Content -LiteralPath $sentinel -Value "preserve" -NoNewline
 
-    & $uninstallScript -InstallPrefix $install
+    & $uninstallScript -InstallPrefix $install -ScheduledTaskName $taskName -TaskStorePath $taskStore -RunRegistryPath $runStore -StartupDir $startup
     if ($LASTEXITCODE -ne 0) {
         throw "uninstall script failed with exit code $LASTEXITCODE"
     }

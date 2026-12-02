@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Debug)]
 pub struct BrowserBridgeConfig {
     pub address: String,
@@ -20,9 +24,18 @@ pub struct BrowserBridgeConfig {
     pub timeout_ms: u64,
 }
 
+/// Current backend evidence, separate from the static RPC operation catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserCapabilityReport {
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub operations: Vec<String>,
+}
+
 pub struct BrowserProvider {
     config: BrowserBridgeConfig,
     operations: Vec<String>,
+    availability: RwLock<BrowserCapabilityReport>,
 }
 
 impl BrowserProvider {
@@ -63,7 +76,15 @@ impl BrowserProvider {
             .filter_map(Value::as_str)
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
-        Ok(Self { config, operations })
+        Ok(Self {
+            config,
+            operations,
+            availability: RwLock::new(BrowserCapabilityReport {
+                available: true,
+                unavailable_reason: None,
+                operations: Vec::new(),
+            }),
+        })
     }
 
     /// Retries transient loopback connection failures during startup.
@@ -108,10 +129,237 @@ impl BrowserProvider {
         }
     }
 
+    /// Creates a reconnectable browser provider bound to a validated loopback bridge address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `invalid_arguments` error when `config.address` is empty or not a loopback IP socket.
+    pub fn new_reconnectable(config: BrowserBridgeConfig) -> Result<Self, CapabilityError> {
+        if config.address.trim().is_empty() {
+            return Err(invalid("browser bridge address must be non-empty"));
+        }
+        let address = config
+            .address
+            .parse::<SocketAddr>()
+            .map_err(|_| invalid("browser bridge address must be an IP socket address"))?;
+        if !address.ip().is_loopback() {
+            return Err(invalid("browser bridge address must be loopback-only"));
+        }
+        let operations = [
+            "status",
+            "pages",
+            "create_tab",
+            "snapshot",
+            "navigate",
+            "close",
+            "act",
+            "wait",
+            "upload",
+            "downloads",
+            "diagnostics",
+            "checkpoint",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        Ok(Self {
+            config,
+            operations,
+            availability: RwLock::new(BrowserCapabilityReport {
+                available: false,
+                unavailable_reason: Some(
+                    "browser bridge is in standby / not yet connected".to_owned(),
+                ),
+                operations: Vec::new(),
+            }),
+        })
+    }
+
     #[must_use]
     pub fn operations(&self) -> &[String] {
         &self.operations
     }
+
+    #[must_use]
+    pub fn current_capability_report(&self) -> BrowserCapabilityReport {
+        self.availability.read().map_or_else(
+            |_| BrowserCapabilityReport {
+                available: false,
+                unavailable_reason: Some("browser provider availability lock poisoned".to_owned()),
+                operations: Vec::new(),
+            },
+            |guard| guard.clone(),
+        )
+    }
+
+    #[must_use]
+    pub fn current_availability(&self) -> (bool, Option<String>) {
+        let report = self.current_capability_report();
+        (report.available, report.unavailable_reason)
+    }
+
+    /// Probes the loopback browser bridge using `browser.status` and updates cached availability.
+    pub async fn probe_status(&self) -> (bool, Option<String>) {
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let next = match rpc_call(
+            &self.config,
+            json!({
+                "type": "invoke",
+                "request_id": format!("probe-{seq}"),
+                "token": self.config.token,
+                "capability": "browser.status",
+                "arguments": {},
+            }),
+        )
+        .await
+        {
+            Ok(response) if response["status"] == "success" => {
+                return self.set_status_report(&response["data"]);
+            }
+            Ok(response) => (false, Some(response_error(&response).message)),
+            Err(error) => (false, Some(error.message)),
+        };
+        self.set_availability(next.0, next.1.clone());
+        next
+    }
+
+    fn set_status_report(&self, data: &Value) -> (bool, Option<String>) {
+        let (available, reason) = availability_from_status_data(data);
+        let advertised = data
+            .pointer("/capabilities/operations")
+            .and_then(Value::as_array);
+        let unavailable = data
+            .pointer("/capabilities/unavailable_operations")
+            .and_then(Value::as_array);
+        // The RPC handshake describes what the bridge understands, not what its
+        // currently attached backend can do. Only report observed support.
+        let mut operations = if available {
+            self.operations
+                .iter()
+                .filter(|op| {
+                    let name = op.as_str();
+                    let reported = name == "status"
+                        || advertised.is_some_and(|items| {
+                            items.iter().any(|item| item.as_str() == Some(name))
+                        });
+                    reported
+                        && !unavailable.is_some_and(|items| {
+                            items.iter().any(|item| item.as_str() == Some(name))
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        operations.sort();
+        operations.dedup();
+        if let Ok(mut guard) = self.availability.write() {
+            *guard = BrowserCapabilityReport {
+                available,
+                unavailable_reason: reason.clone(),
+                operations,
+            };
+        }
+        (available, reason)
+    }
+
+    fn set_availability(&self, available: bool, reason: Option<String>) {
+        if let Ok(mut guard) = self.availability.write() {
+            guard.available = available;
+            guard.unavailable_reason = reason;
+            if !available {
+                guard.operations.clear();
+            }
+        }
+    }
+
+    /// Single-RPC refresh: performs one side-effect-free
+    /// `browser.status` RPC, updates the cached capability report exactly
+    /// as [`BrowserProvider::probe_status`], and returns the
+    /// [`ProbeReport`] exactly as [`BrowserProvider::probe`]. Runtime
+    /// refresh paths use this so one bridge round-trip serves both the
+    /// cached operations list and health tracking.
+    ///
+    /// # Errors
+    ///
+    /// Returns the bridge RPC error when the probe cannot complete.
+    pub async fn probe_with_report(&self) -> Result<ProbeReport, CapabilityError> {
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let response = rpc_call(
+            &self.config,
+            json!({
+                "type": "invoke",
+                "request_id": format!("probe-{seq}"),
+                "token": self.config.token,
+                "capability": "browser.status",
+                "arguments": {},
+            }),
+        )
+        .await;
+        match response {
+            Ok(response) if response["status"] == "success" => {
+                self.set_status_report(&response["data"]);
+                let degraded_reason =
+                    if response.pointer("/data/available") == Some(&Value::Bool(false)) {
+                        Some("browser bridge reports unavailable".to_owned())
+                    } else {
+                        None
+                    };
+                Ok(ProbeReport { degraded_reason })
+            }
+            Ok(response) => {
+                let error = response_error(&response);
+                self.set_availability(false, Some(error.message.clone()));
+                Err(error)
+            }
+            Err(error) => {
+                self.set_availability(false, Some(error.message.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    /// Live-readiness probe: a side-effect-free `browser.status` RPC.
+    ///
+    /// Used by runtime capability reporting to re-verify the bridge at
+    /// read time instead of trusting the startup handshake. A reachable
+    /// bridge that reports itself unavailable yields a degraded report;
+    /// transport failures reuse the standard error mapping so callers can
+    /// distinguish unreachable (`Disconnected`) from impaired.
+    ///
+    /// # Errors
+    ///
+    /// Returns the bridge RPC error when the probe cannot complete.
+    pub async fn probe(&self) -> Result<ProbeReport, CapabilityError> {
+        let response = rpc_call(
+            &self.config,
+            json!({
+                "type": "invoke",
+                "request_id": "probe",
+                "token": self.config.token,
+                "capability": "browser.status",
+                "arguments": {},
+            }),
+        )
+        .await?;
+        if response["status"] != "success" {
+            return Err(response_error(&response));
+        }
+        let degraded_reason = if response.pointer("/data/available") == Some(&Value::Bool(false)) {
+            Some("browser bridge reports unavailable".to_owned())
+        } else {
+            None
+        };
+        Ok(ProbeReport { degraded_reason })
+    }
+}
+
+/// Outcome of a [`BrowserProvider::probe`]: reachable-and-healthy when
+/// `degraded_reason` is `None`, reachable-but-impaired otherwise.
+#[derive(Clone, Debug)]
+pub struct ProbeReport {
+    pub degraded_reason: Option<String>,
 }
 
 #[async_trait]
@@ -128,7 +376,7 @@ impl CapabilityProvider for BrowserProvider {
         if let Some(object) = arguments.as_object_mut() {
             object.remove("ownership");
         }
-        let response = rpc_call(
+        let response = match rpc_call(
             &self.config,
             json!({
                 "type": "invoke",
@@ -144,18 +392,75 @@ impl CapabilityProvider for BrowserProvider {
                 "expectations": invocation.expectations,
             }),
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                if matches!(
+                    error.code,
+                    ErrorCode::Disconnected | ErrorCode::Timeout | ErrorCode::CapabilityUnavailable
+                ) {
+                    self.set_availability(false, Some(error.message.clone()));
+                }
+                return Err(error);
+            }
+        };
 
         if response["status"] != "success" {
-            return Err(response_error(&response));
+            let error = response_error(&response);
+            if matches!(
+                error.code,
+                ErrorCode::CapabilityUnavailable | ErrorCode::Disconnected | ErrorCode::Timeout
+            ) {
+                self.set_availability(false, Some(error.message.clone()));
+            }
+            return Err(error);
+        }
+
+        let data = response.get("data").cloned().unwrap_or(Value::Null);
+        if invocation.capability == "browser.status" {
+            self.set_status_report(&data);
+        } else {
+            self.set_availability(true, None);
         }
 
         Ok(ProviderResult {
-            data: response.get("data").cloned().unwrap_or(Value::Null),
+            data,
             delta: response.get("delta").cloned(),
             verification: parse_verification(response.get("verification")),
         })
     }
+}
+
+fn availability_from_status_data(data: &Value) -> (bool, Option<String>) {
+    if data.get("available").and_then(Value::as_bool) == Some(false) {
+        let reason = data
+            .get("unavailable_reason")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                data.pointer("/capabilities/status")
+                    .and_then(Value::as_str)
+                    .map(|status| format!("Chrome extension is in standby ({status})"))
+            })
+            .unwrap_or_else(|| "browser bridge reported standby / unavailable".to_owned());
+        return (false, Some(reason));
+    }
+    if data
+        .pointer("/capabilities/connected")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        let status = data
+            .pointer("/capabilities/status")
+            .and_then(Value::as_str)
+            .unwrap_or("waiting_for_extension");
+        return (
+            false,
+            Some(format!("Chrome extension is in standby ({status})")),
+        );
+    }
+    (true, None)
 }
 
 async fn rpc_call(config: &BrowserBridgeConfig, request: Value) -> Result<Value, CapabilityError> {

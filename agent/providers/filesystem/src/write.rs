@@ -62,10 +62,22 @@ pub(crate) fn mkdir(arguments: &Value) -> Result<Value, CapabilityError> {
     }))
 }
 
-pub(crate) fn move_path(arguments: &Value) -> Result<Value, CapabilityError> {
+pub(crate) fn move_path(
+    arguments: &Value,
+    allowed: &dyn Fn(&Path, bool) -> bool,
+) -> Result<Value, CapabilityError> {
     let source = path_argument(arguments, "source")?;
     let destination = path_argument(arguments, "destination")?;
     existing_parent(&destination)?;
+
+    // Directory moves and recursive replacements affect every descendant,
+    // not just the endpoints the router authorized. When any descendant
+    // is not write-authorized, reject the whole operation conservatively
+    // instead of relocating or deleting protected content.
+    ensure_tree_write_allowed(&source, allowed)?;
+    if destination.exists() {
+        ensure_tree_write_allowed(&destination, allowed)?;
+    }
 
     let replace = match arguments.get("replace") {
         None | Some(Value::Null) => false,
@@ -96,6 +108,32 @@ pub(crate) fn move_path(arguments: &Value) -> Result<Value, CapabilityError> {
         "destination": destination.to_string_lossy(),
         "replaced": replace,
     }))
+}
+
+fn ensure_tree_write_allowed(
+    root: &Path,
+    allowed: &dyn Fn(&Path, bool) -> bool,
+) -> Result<(), CapabilityError> {
+    if !allowed(root, true) {
+        return Err(CapabilityError {
+            code: ErrorCode::PermissionDenied,
+            message: format!(
+                "path {} is not write-authorized for a recursive operation",
+                root.display()
+            ),
+            recovery_hint: None,
+            details: json!({ "path": root.to_string_lossy() }),
+        });
+    }
+    let metadata = fs::symlink_metadata(root).map_err(|error| io_error(root, &error))?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root).map_err(|error| io_error(root, &error))? {
+        let entry = entry.map_err(|error| io_error(root, &error))?;
+        ensure_tree_write_allowed(&entry.path(), allowed)?;
+    }
+    Ok(())
 }
 
 fn remove_existing(path: &Path) -> Result<(), CapabilityError> {
