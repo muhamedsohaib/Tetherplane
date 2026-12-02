@@ -46,6 +46,8 @@ if ($InstallScheduledTask -and -not $AgentArgumentsFile) {
     throw "-InstallScheduledTask requires -AgentArgumentsFile"
 }
 
+if ($UpdateTrustHmacKeyBase64) { throw "HMAC update trust is unsupported; provision only an external RSA public key" }
+
 # --- Phase 1: Complete pre-interruption validation BEFORE stopping or deleting any live agent ---
 $integrity = Test-TetherplanePackageIntegrity `
     -PackageRoot $package `
@@ -219,18 +221,10 @@ Write-TetherplaneJsonAtomic -Path (Join-Path $configDir "install.json") -Data $r
 
 $trustPath = Join-Path $configDir "update-trust.json"
 if (-not (Test-Path -LiteralPath $trustPath -PathType Leaf)) {
-    if($UpdateTrustHmacKeyBase64){ throw "HMAC trust provisioning removed - use provision-update-trust.ps1 to provision RSA public key" }
-    # PS5.1 compatible random: use RNGCryptoServiceProvider
-    $kp = New-TetherplaneRsaKeyPair -KeySize 2048
-    $trustData = [ordered]@{ trusted_issuers = [ordered]@{} }
-    $trustData.trusted_issuers[$UpdateTrustIssuer] = [ordered]@{ algorithm = "rsa-pkcs1-sha256"; modulus_base64 = $kp.ModulusB64; exponent_base64 = $kp.ExponentB64 }
-    Write-TetherplaneJsonAtomic -Path $trustPath -Data $trustData -Depth 6
-    Protect-TetherplanePrivatePath -Path $trustPath
-    # Private key is NOT stored on device - emit to provisioning log only for isolated test lab; operator must archive securely
-    $privLog = Join-Path $configDir "update-trust-private.log"
-    Write-Warning "Generated ephemeral RSA keypair for isolated provisioning. Private key archived to $privLog - move to offline vault and delete from device in production."
-    [IO.File]::WriteAllText($privLog, $kp.PrivateXml, [Text.Encoding]::UTF8)
-    Protect-TetherplanePrivatePath -Path $privLog
+    Write-Warning "Updates are disabled until the owner provisions an external RSA public key. Installation does not generate signing keys."
+}
+elseif (Test-Path -LiteralPath (Join-Path $configDir "update-trust-private.log")) {
+    Write-Warning "Legacy local signing key detected. Updates remain blocked until owner-authorized external trust rotation."
 }
 
 $txStatePath = Join-Path $configDir "update-state.json"

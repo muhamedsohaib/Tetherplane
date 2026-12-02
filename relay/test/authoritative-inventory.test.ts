@@ -451,7 +451,7 @@ test("E5: owner dashboard can revoke device credentials through the portal API",
       token: "owner-token",
     });
     assert.equal(foreign.status, 403);
-    const revoked = await jsonRequest(base, "/portal/api/devices/Leno/revoke", {
+    const revoked = await jsonRequest(base, "/portal/api/devices/fixture-a/revoke", {
       method: "POST",
       token: "owner-token",
     });

@@ -36,6 +36,7 @@ $auth=[ordered]@{
 $tmp=$auth | ConvertTo-Json -Depth 10 | ConvertFrom-Json
 $canonical=Get-TetherplaneAuthorizationCanonicalJson -Authorization $tmp
 $rsa=New-Object System.Security.Cryptography.RSACryptoServiceProvider
+$rsa.PersistKeyInCsp=$false
 try{
     $rsa.FromXmlString($privXml)
     $sig=[Convert]::ToBase64String($rsa.SignData([Text.Encoding]::UTF8.GetBytes($canonical), [Security.Cryptography.SHA256]::Create()))

@@ -1826,7 +1826,9 @@ function Invoke-TetherplaneInterruptedUpdateRecovery {
 function Get-TetherplaneUpdateTrust {
     param([Parameter(Mandatory=$true)][string]$InstallPrefix)
     $trustPath = Join-Path ([IO.Path]::GetFullPath($InstallPrefix)) "config\update-trust.json"
+    if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $trustPath) "update-trust-private.log")) { throw "legacy local signing key detected; updates require owner-authorized external trust rotation" }
     if (-not (Test-Path -LiteralPath $trustPath -PathType Leaf)) { return $null }
+    Test-TetherplaneNoReparsePoint -Path $trustPath
     try { $t=Read-TetherplaneJson -Path $trustPath; if($t.trusted_issuers){ foreach($k in @($t.trusted_issuers.PSObject.Properties)){ if($k.Value.PSObject.Properties.Name -contains "hmac_key_base64"){ throw "legacy HMAC trust store rejected - re-provision with RSA asymmetric trust (provision-update-trust.ps1)" } } } return $t } catch { throw "update trust store unreadable at $trustPath : $($_.Exception.Message)" }
 }
 

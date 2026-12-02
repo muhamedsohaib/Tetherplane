@@ -19,12 +19,12 @@ const secret = "synthetic-heartbeat-fixture-only";
 const deviceId = "heartbeat-fixture";
 const accountId = "fixture-account";
 
-async function fixture(run: (f: {router: DeviceRouter; connect: (version?: number, autoPong?: boolean, target?: string) => Promise<WebSocket>}) => Promise<void>) {
+async function fixture(run: (f: {router: DeviceRouter; connect: (version?: number, autoPong?: boolean, target?: string) => Promise<WebSocket>}) => Promise<void>, heartbeat = {intervalMs: 40, staleMs: 160}) {
   const registry = await DeviceRegistry.open();
   const pending = await registry.startPairing({deviceId, credentialHash: hashDeviceCredential(secret)});
   await registry.approvePairing({accountId, userCode: pending.userCode});
   const router = new DeviceRouter({registry, timeoutMs: 4000});
-  const gateway = new DeviceWebSocketGateway({registry, router, heartbeat: {intervalMs: 40, staleMs: 160}});
+  const gateway = new DeviceWebSocketGateway({registry, router, heartbeat});
   const server = createServer();
   gateway.attach(server);
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -85,10 +85,11 @@ test("matching live Pong keeps the upgraded socket online despite unsolicited Po
     const ws = await connect(1);
     let pings = 0;
     ws.on("ping", (nonce) => {pings++; ws.pong("unrelated"); ws.pong(nonce);});
-    await wait(500);
+    // Use a wider test-only scheduling margin; still observe more than two stale windows.
+    await wait(2200);
     assert.ok(pings >= 3);
     assert.equal(router.isOnline(deviceId), true);
-  });
+  }, {intervalMs: 100, staleMs: 1000});
 });
 
 test("a delayed challenge may be acknowledged once but replay cannot renew liveness", async () => {

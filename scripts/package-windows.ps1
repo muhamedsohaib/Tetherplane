@@ -102,6 +102,7 @@ Copy-Item -LiteralPath (Join-Path $repo "packaging\windows\tetherplane-agent.ps1
 Copy-Item -LiteralPath (Join-Path $repo "packaging\windows\tetherplane-connection-control.ps1") -Destination (Join-Path $output "launch\tetherplane-connection-control.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $repo "scripts\install-windows.ps1") -Destination (Join-Path $output "install-windows.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $repo "scripts\update-windows.ps1") -Destination (Join-Path $output "update-windows.ps1") -Force
+Copy-Item -LiteralPath (Join-Path $repo "scripts\provision-update-trust.ps1") -Destination (Join-Path $output "launch\provision-update-trust.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $repo "scripts\install-model-worker-windows.ps1") -Destination (Join-Path $output "install-model-worker-windows.ps1") -Force
 Copy-Item -LiteralPath (Join-Path $repo "scripts\uninstall-windows.ps1") -Destination (Join-Path $output "uninstall-windows.ps1") -Force
 
