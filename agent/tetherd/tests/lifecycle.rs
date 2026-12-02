@@ -124,6 +124,27 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     pred()
 }
 
+fn relay_fixture_command(
+    relay_url: &str,
+    device_id: &str,
+    credential: &Path,
+    state: &Path,
+    allowed: &Path,
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tetherd"));
+    command
+        .args(["--relay-url", relay_url, "--relay-allow-insecure-localhost"])
+        .args(["--device-id", device_id])
+        .arg("--device-credential-file")
+        .arg(credential)
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--allow")
+        .arg(allowed)
+        .stdin(Stdio::null());
+    command
+}
+
 #[test]
 fn duplicate_relay_agent_on_same_state_dir_fails_fast_with_lock_exit_code() {
     let tmp = TempDir::new("same-state");
@@ -136,25 +157,12 @@ fn duplicate_relay_agent_on_same_state_dir_fails_fast_with_lock_exit_code() {
     let (port, connections, stop) = spawn_holding_relay_stub(None);
     let relay_url = format!("ws://127.0.0.1:{port}/device");
 
-    let first_child = Command::new(env!("CARGO_BIN_EXE_tetherd"))
-        .args([
-            "--relay-url",
-            &relay_url,
-            "--relay-allow-insecure-localhost",
-            "--device-id",
-            "Leno",
-            "--device-credential-file",
-            cred.to_str().unwrap(),
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--allow",
-            allow_dir.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn first tetherd");
+    let first_child =
+        relay_fixture_command(&relay_url, "fixture-device", &cred, &state_dir, &allow_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn first tetherd");
     let mut first = ChildGuard::new(first_child);
 
     assert!(
@@ -171,25 +179,11 @@ fn duplicate_relay_agent_on_same_state_dir_fails_fast_with_lock_exit_code() {
     );
     let meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
     assert_eq!(meta["pid"].as_u64(), Some(u64::from(first.id())));
-    assert_eq!(meta["device_id"].as_str(), Some("Leno"));
+    assert_eq!(meta["device_id"].as_str(), Some("fixture-device"));
 
     let initial_connections = connections.load(Ordering::SeqCst);
 
-    let second = Command::new(env!("CARGO_BIN_EXE_tetherd"))
-        .args([
-            "--relay-url",
-            &relay_url,
-            "--relay-allow-insecure-localhost",
-            "--device-id",
-            "Leno",
-            "--device-credential-file",
-            cred.to_str().unwrap(),
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--allow",
-            allow_dir.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
+    let second = relay_fixture_command(&relay_url, "fixture-device", &cred, &state_dir, &allow_dir)
         .output()
         .expect("run second tetherd");
 
@@ -217,25 +211,12 @@ fn duplicate_relay_agent_on_same_state_dir_fails_fast_with_lock_exit_code() {
     // Crash recovery: killing the first agent must release the OS lock automatically.
     first.kill_and_wait();
 
-    let third_child = Command::new(env!("CARGO_BIN_EXE_tetherd"))
-        .args([
-            "--relay-url",
-            &relay_url,
-            "--relay-allow-insecure-localhost",
-            "--device-id",
-            "Leno",
-            "--device-credential-file",
-            cred.to_str().unwrap(),
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--allow",
-            allow_dir.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn replacement tetherd after crash");
+    let third_child =
+        relay_fixture_command(&relay_url, "fixture-device", &cred, &state_dir, &allow_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn replacement tetherd after crash");
     let mut third = ChildGuard::new(third_child);
 
     assert!(

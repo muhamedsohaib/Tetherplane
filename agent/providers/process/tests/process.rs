@@ -146,7 +146,7 @@ async fn gated_incremental_output_has_no_duplicates_or_omissions() {
         .await
         .unwrap();
     let handle = started.data["handle"].as_str().unwrap().to_owned();
-    assert!(started.data["stdout"].as_str().unwrap().is_empty());
+    assert_eq!(started.data["stdout"].as_str().unwrap(), "");
     for (marker, timeout_ms) in [("one", 1_500), ("two", 2_000)] {
         provider
             .execute(&invocation_for(
@@ -182,7 +182,7 @@ async fn gated_incremental_output_has_no_duplicates_or_omissions() {
         ))
         .await
         .unwrap();
-    assert!(final_read.data["stdout"].as_str().unwrap().is_empty());
+    assert_eq!(final_read.data["stdout"].as_str().unwrap(), "");
     assert_eq!(final_read.data["running"].as_bool(), Some(false));
 }
 

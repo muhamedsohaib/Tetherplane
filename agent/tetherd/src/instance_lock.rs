@@ -21,7 +21,7 @@ pub(crate) struct InstanceMetadata {
 pub(crate) enum InstanceLockError {
     AlreadyLocked {
         lock_path: PathBuf,
-        holder: Option<InstanceMetadata>,
+        holder: Option<Box<InstanceMetadata>>,
     },
     Io {
         path: PathBuf,
@@ -67,7 +67,9 @@ impl Drop for LockEntry {
 }
 
 pub(crate) struct InstanceLock {
-    _entries: Vec<LockEntry>,
+    // Owning these guards keeps the OS locks held for the runtime lifetime.
+    #[cfg_attr(not(test), allow(dead_code, reason = "RAII lock ownership"))]
+    entries: Vec<LockEntry>,
 }
 
 impl InstanceLock {
@@ -129,7 +131,7 @@ impl InstanceLock {
             match file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
-                    let holder = read_metadata(&meta_path);
+                    let holder = read_metadata(&meta_path).map(Box::new);
                     return Err(InstanceLockError::AlreadyLocked { lock_path, holder });
                 }
                 Err(TryLockError::Error(error)) => {
@@ -157,12 +159,12 @@ impl InstanceLock {
             });
         }
 
-        Ok(Self { _entries: entries })
+        Ok(Self { entries })
     }
 
     #[cfg(test)]
     pub(crate) fn lock_count(&self) -> usize {
-        self._entries.len()
+        self.entries.len()
     }
 }
 

@@ -748,6 +748,13 @@ fn tail_evidence_id(path: &Path) -> Result<Option<String>, CapabilityError> {
     Ok(Some(record.body.evidence_id))
 }
 
+#[cfg_attr(
+    not(unix),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Keep the fallible Unix durability interface on platforms without directory fsync"
+    )
+)]
 fn sync_dir(directory: &Path) -> Result<(), CapabilityError> {
     #[cfg(unix)]
     {

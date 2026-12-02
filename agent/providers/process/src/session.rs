@@ -447,22 +447,6 @@ async fn drain_readers(handles: Vec<JoinHandle<io::Result<()>>>) {
     }
 }
 
-#[cfg(test)]
-mod drain_deadline_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn two_blocked_readers_share_one_drain_budget() {
-        let handles = vec![
-            tokio::spawn(std::future::pending::<io::Result<()>>()),
-            tokio::spawn(std::future::pending::<io::Result<()>>()),
-        ];
-        tokio::time::timeout(Duration::from_millis(1_500), drain_readers(handles))
-            .await
-            .expect("two blocked readers must not consume two separate one-second budgets");
-    }
-}
-
 fn kill_descendants(root_pid: u32) {
     // Processes-only snapshots: System::new_all refreshes disks, users,
     // networks and CPU as well, which stalls termination for seconds on
@@ -666,5 +650,21 @@ fn provider_error_message(message: &str, program: &str) -> CapabilityError {
         message: message.to_owned(),
         recovery_hint: None,
         details: json!({ "program": program }),
+    }
+}
+
+#[cfg(test)]
+mod drain_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn two_blocked_readers_share_one_drain_budget() {
+        let handles = vec![
+            tokio::spawn(std::future::pending::<io::Result<()>>()),
+            tokio::spawn(std::future::pending::<io::Result<()>>()),
+        ];
+        tokio::time::timeout(Duration::from_millis(1_500), drain_readers(handles))
+            .await
+            .expect("two blocked readers must not consume two separate one-second budgets");
     }
 }

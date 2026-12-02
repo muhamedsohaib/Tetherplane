@@ -516,6 +516,10 @@ async fn connect_and_run(
     .await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep the authenticated connection setup and teardown in one auditable scope"
+)]
 async fn connect_and_run_with_timing(
     runtime: Arc<AgentRuntime>,
     config: &RelayConfig,
@@ -719,6 +723,11 @@ where
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Keep socket, policy ACK, queue, heartbeat and readiness ordering in a single event loop"
+)]
 async fn run_loop_with_readiness<S, E, F, P, G, Q, H>(
     mut socket: S,
     device_id: &str,
@@ -775,7 +784,7 @@ where
 
         let expiry_deadline = queue.expiry_deadline(pending_wait);
         tokio::select! {
-            _ = await_queue_expiry(expiry_deadline) => {
+            () = await_queue_expiry(expiry_deadline) => {
                 // The worker may be busy indefinitely. A queued request must
                 // still settle before the relay's own response deadline.
                 expire_queued(&mut socket, device_id, pending_wait, &mut queue).await?;
@@ -1236,7 +1245,9 @@ mod tests {
     fn heartbeat_rejects_unsolicited_wrong_stale_and_duplicate_pongs() {
         let mut heartbeat =
             RelayHeartbeat::new(Duration::from_millis(50), Duration::from_millis(100));
-        let expired = Instant::now() - Duration::from_millis(200);
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(200))
+            .unwrap();
         heartbeat.last_pong = expired;
         assert!(!heartbeat.observe_pong(b"unsolicited"));
         assert_eq!(heartbeat.last_pong, expired);
@@ -2112,6 +2123,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One end-to-end fixture verifies expiry and non-execution together"
+    )]
     async fn expired_queue_items_are_rejected_never_executed() {
         // route-first holds the single worker on a release gate.
         // route-expired must settle while the worker is still held, not

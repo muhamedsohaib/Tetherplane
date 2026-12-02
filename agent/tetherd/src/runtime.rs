@@ -753,6 +753,10 @@ impl AgentRuntime {
     /// every transport. Callers that own the connection lifecycle pass
     /// their context here; absent fields are recorded as explicit
     /// observation gaps instead of guessed.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep authorization, idempotency, dispatch and evidence ordering together"
+    )]
     pub async fn execute_with_context(
         &self,
         mut invocation: InvocationEnvelope,
@@ -3578,6 +3582,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One fixture checks all mutually exclusive principal cases against the same ceiling"
+    )]
     async fn relay_bound_rejects_mismatched_missing_spoofed_and_preserves_operator_isolation() {
         use tether_core::{PrincipalAuthentication, PrincipalProfile, PrincipalRole};
         let state = TempStateDir::create();

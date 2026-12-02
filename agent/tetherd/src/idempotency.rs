@@ -370,6 +370,13 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> Result<T
         .map_err(|error| provider_failure(format!("invalid {label}: {error}")))
 }
 
+#[cfg_attr(
+    not(unix),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Keep the fallible Unix durability interface on platforms without directory fsync"
+    )
+)]
 fn sync_dir(directory: &Path) -> Result<(), CapabilityError> {
     #[cfg(unix)]
     {

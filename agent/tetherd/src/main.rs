@@ -12,7 +12,7 @@ mod relay_ws;
 mod runtime;
 mod stdio_rpc;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -136,6 +136,10 @@ fn load_arguments_file(path: &std::path::Path) -> Result<Vec<String>, String> {
     Ok(arguments)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Centralize the exhaustive CLI flag parser and validation"
+)]
 fn parse_expanded_args<I, S>(args: I) -> Result<CliOptions, String>
 where
     I: IntoIterator<Item = S>,
@@ -234,8 +238,8 @@ where
         device_credential_file,
         relay_ca_cert,
         relay_allow_insecure_localhost,
-        state_dir.is_some(),
-        instance_lock.is_some(),
+        state_dir.as_deref(),
+        instance_lock.as_deref(),
     )?;
 
     Ok(CliOptions {
@@ -258,15 +262,15 @@ fn resolve_transport_mode(
     device_credential_file: Option<PathBuf>,
     ca_cert_file: Option<PathBuf>,
     allow_insecure_localhost: bool,
-    has_state_dir: bool,
-    has_instance_lock: bool,
+    state_dir: Option<&Path>,
+    instance_lock: Option<&Path>,
 ) -> Result<TransportMode, String> {
     match (stdio_rpc, relay_url) {
         (true, None) => {
             if device_id.is_some()
                 || device_credential_file.is_some()
                 || ca_cert_file.is_some()
-                || has_instance_lock
+                || instance_lock.is_some()
             {
                 return Err(
                     "--device-id, --device-credential-file, --relay-ca-cert, and --instance-lock require --relay-url"
@@ -276,7 +280,7 @@ fn resolve_transport_mode(
             Ok(TransportMode::Stdio)
         }
         (false, Some(url)) => {
-            if !has_state_dir {
+            if state_dir.is_none() {
                 return Err(
                     "--relay-url requires --state-dir for durable policy persistence".to_owned(),
                 );
@@ -479,6 +483,10 @@ async fn main() {
     std::process::exit(code);
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep configuration validation, instance lock lifetime and runtime startup order explicit"
+)]
 async fn run() -> i32 {
     let options = match parse_args() {
         Ok(options) => options,
@@ -832,7 +840,7 @@ mod tests {
             b"not-json".as_slice(),
             br#"{"args":["--stdio-rpc"]}"#.as_slice(),
             br#"["--stdio-rpc",42]"#.as_slice(),
-            br#"[]"#.as_slice(),
+            b"[]".as_slice(),
             br#"["--stdio-rpc","synthetic-sensitive-marker"]"#.as_slice(),
         ] {
             let fixture = ArgumentsFileFixture::new(bytes);
