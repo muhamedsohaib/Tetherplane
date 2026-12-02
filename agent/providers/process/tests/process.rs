@@ -131,6 +131,61 @@ async fn default_reads_return_only_output_not_previously_delivered() {
     assert!(second.data["stdout"].as_str().unwrap().contains("two"));
 }
 
+// Unlike the original timing-sensitive ping/sleep probe, this fixture
+// makes output production causal. Keep the original probe unchanged.
+#[cfg(windows)]
+const GATED_INCREMENTAL_SCRIPT: &str = "set /p gate= & echo one & set /p gate= & echo two";
+#[cfg(unix)]
+const GATED_INCREMENTAL_SCRIPT: &str = "read line; printf 'one\\n'; read line; printf 'two\\n'";
+
+#[tokio::test]
+async fn gated_incremental_output_has_no_duplicates_or_omissions() {
+    let provider = ProcessProvider::new();
+    let started = provider
+        .execute(&invocation(shell_arguments(GATED_INCREMENTAL_SCRIPT, 0)))
+        .await
+        .unwrap();
+    let handle = started.data["handle"].as_str().unwrap().to_owned();
+    assert_eq!(started.data["stdout"].as_str().unwrap(), "");
+    for (marker, timeout_ms) in [("one", 1_500), ("two", 2_000)] {
+        provider
+            .execute(&invocation_for(
+                "process.input",
+                json!({
+                    "handle": handle, "data": "continue\n"
+                }),
+            ))
+            .await
+            .unwrap();
+        let read = provider
+            .execute(&invocation_for(
+                "process.read",
+                json!({
+                    "handle": handle, "timeout_ms": timeout_ms
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            read.data["stdout"].as_str().unwrap().trim(),
+            marker,
+            "unexpected read: {:?}",
+            read.data
+        );
+    }
+    let final_read = provider
+        .execute(&invocation_for(
+            "process.read",
+            json!({
+                "handle": handle, "timeout_ms": 2_000
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(final_read.data["stdout"].as_str().unwrap(), "");
+    assert_eq!(final_read.data["running"].as_bool(), Some(false));
+}
+
 #[cfg(windows)]
 const READBACK_SCRIPT: &str = "echo alpha & echo beta";
 #[cfg(unix)]
@@ -509,4 +564,151 @@ async fn spawned_process_registers_trusted_ownership_and_termination_revokes_it(
         .unwrap();
 
     assert_eq!(ownership.origin(&ResourceKey::Process(pid)), None);
+}
+
+// A reparented (non-descendant) grandchild that inherits the session's
+// stdout pipe must not wedge forced termination: the pipe never sees
+// EOF, so an unbounded output drain would hang past every budget.
+#[cfg(unix)]
+const PIPE_HOLDER_SCRIPT: &str = "(setsid sleep 119 &) ; sleep 61";
+
+#[cfg(unix)]
+fn kill_pipe_holders() {
+    // Best-effort cleanup of the reparented holder; it exits on its own
+    // after 119 s even if this fails.
+    let _ = std::process::Command::new("pkill")
+        .args(["-f", "sleep 119"])
+        .output();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn force_terminate_stays_bounded_when_reparented_holder_keeps_pipe_open() {
+    let provider = ProcessProvider::new();
+    let started = provider
+        .execute(&invocation(shell_arguments(PIPE_HOLDER_SCRIPT, 0)))
+        .await
+        .unwrap();
+    let handle = started.data["handle"].as_str().unwrap().to_owned();
+
+    let terminated = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.execute(&invocation_for(
+            "process.terminate",
+            json!({
+                "handle": handle,
+                "grace_ms": 50,
+                "force": true,
+            }),
+        )),
+    )
+    .await
+    .expect("forced termination must stay bounded even with a pipe holder");
+    kill_pipe_holders();
+    let terminated = terminated.unwrap();
+
+    assert_eq!(terminated.data["running"].as_bool(), Some(false));
+    assert_eq!(
+        terminated.data["terminal_reason"].as_str(),
+        Some("forced_termination")
+    );
+}
+
+// Portable-PTY delivers SIGHUP (catchable) as its Unix force signal, so
+// a child ignoring SIGHUP must still be reaped via escalation.
+#[cfg(unix)]
+const HUP_IGNORING_PTY_SCRIPT: &str = "trap '' HUP; sleep 30";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn force_terminate_pty_escalates_past_ignored_hup() {
+    let provider = ProcessProvider::new();
+    let started = provider
+        .execute(&invocation(json!({
+            "program": "/bin/sh",
+            "args": ["-c", HUP_IGNORING_PTY_SCRIPT],
+            "wait_ms": 100,
+            "pty": true,
+        })))
+        .await
+        .unwrap();
+    let handle = started.data["handle"].as_str().unwrap().to_owned();
+
+    let terminated = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.execute(&invocation_for(
+            "process.terminate",
+            json!({
+                "handle": handle,
+                "grace_ms": 50,
+                "force": true,
+            }),
+        )),
+    )
+    .await
+    .expect("PTY force escalation must stay bounded")
+    .unwrap();
+
+    assert_eq!(terminated.data["running"].as_bool(), Some(false));
+    assert_eq!(
+        terminated.data["terminal_reason"].as_str(),
+        Some("forced_termination")
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn proc_cmdlines_contain(marker: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let cmdline_path = entry.path().join("cmdline");
+        let Ok(bytes) = std::fs::read(&cmdline_path) else {
+            continue;
+        };
+        let flattened: Vec<u8> = bytes
+            .iter()
+            .map(|b| if *b == 0 { b' ' } else { *b })
+            .collect();
+        if String::from_utf8_lossy(&flattened).contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn force_terminate_kills_descendant_tree_not_just_root() {
+    let provider = ProcessProvider::new();
+    let started = provider
+        .execute(&invocation(shell_arguments("sleep 62 & wait", 0)))
+        .await
+        .unwrap();
+    let handle = started.data["handle"].as_str().unwrap().to_owned();
+
+    let terminated = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.execute(&invocation_for(
+            "process.terminate",
+            json!({
+                "handle": handle,
+                "grace_ms": 50,
+                "force": true,
+            }),
+        )),
+    )
+    .await
+    .expect("tree termination must stay bounded")
+    .unwrap();
+    assert_eq!(terminated.data["running"].as_bool(), Some(false));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while proc_cmdlines_contain("sleep 62") && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !proc_cmdlines_contain("sleep 62"),
+        "descendant sleep 62 must not survive forced tree termination"
+    );
 }

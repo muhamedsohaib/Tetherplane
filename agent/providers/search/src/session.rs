@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
@@ -18,6 +19,14 @@ pub(crate) struct SearchSession {
     queue_capacity: usize,
     state: AtomicU8,
     cancelled: AtomicBool,
+    /// Root the session was authorized for at `search.start`; reads
+    /// re-validate it against current policy before disclosing results.
+    root: PathBuf,
+    /// Synchronized policy revision bound at start (informational;
+    /// enforcement re-evaluates current policy, never this snapshot).
+    started_revision: Option<u64>,
+    /// Initiating identity; lifecycle and metadata are bound to it.
+    owner_principal_id: Option<String>,
 }
 
 impl SearchSession {
@@ -25,6 +34,9 @@ impl SearchSession {
         sender: SyncSender<Value>,
         receiver: Receiver<Value>,
         queue_capacity: usize,
+        root: PathBuf,
+        started_revision: Option<u64>,
+        owner_principal_id: Option<String>,
     ) -> Self {
         Self {
             sender,
@@ -34,7 +46,22 @@ impl SearchSession {
             queue_capacity,
             state: AtomicU8::new(RUNNING),
             cancelled: AtomicBool::new(false),
+            root,
+            started_revision,
+            owner_principal_id,
         }
+    }
+
+    pub(crate) fn root(&self) -> &PathBuf {
+        &self.root
+    }
+
+    pub(crate) fn owner_principal_id(&self) -> Option<&str> {
+        self.owner_principal_id.as_deref()
+    }
+
+    pub(crate) fn started_revision(&self) -> Option<u64> {
+        self.started_revision
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {

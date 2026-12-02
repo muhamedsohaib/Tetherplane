@@ -2,6 +2,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { createConnection, createServer, type Socket } from "node:net";
 import {
   mkdtemp,
   mkdir,
@@ -120,6 +121,7 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
     port: 0,
   });
 
+  let transport: Awaited<ReturnType<typeof loopbackTransportFixture>> | null = null;
   let child: ChildProcess | null = null;
   let clientA: Client | null = null;
   let clientB: Client | null = null;
@@ -157,12 +159,13 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
     assert.equal(approved.status, 200);
     assert.equal(approved.body.accountId, "account-a");
 
+    transport = await loopbackTransportFixture(address.deviceWsUrl);
     const stderr: string[] = [];
     child = spawn(
       tetherdPath,
       [
         "--relay-url",
-        address.deviceWsUrl,
+        transport.url,
         "--relay-allow-insecure-localhost",
         "--device-id",
         "Leno",
@@ -185,7 +188,7 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
     child.stderr?.on("data", (chunk) => stderr.push(String(chunk)));
 
     await until(
-      () => relay.router.isOnline("Leno"),
+      () => currentPolicyConfirmed(relay, "Leno"),
       6_000,
       () => childStateError(child, stderr),
     );
@@ -323,16 +326,22 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
     );
     assert.equal(writeAudit.actor.id, "client-a");
 
-    relay.deviceGateway.disconnectDevice("Leno");
+    // Drop only this fixture's TCP transport, without sending the
+    // authentication-fatal 4001 close reserved for credential revocation.
+    // Hold the transport down until the old generation is disconnected.
+    transport.drop();
     await until(() => !relay.router.isOnline("Leno"));
+    assert.ok(await relay.registry.authenticateDevice("Leno", deviceSecret));
+    transport.resume();
     await until(
-      () => relay.router.isOnline("Leno"),
+      () => currentPolicyConfirmed(relay, "Leno"),
       7_000,
       () => childStateError(child, stderr),
     );
+    assert.equal(child.exitCode, null);
 
-    const replayedAppend =
-      await clientA.callTool(appendArguments);
+    // Replay the same idempotency key only after a fresh generation ACK.
+    const replayedAppend = await clientA.callTool(appendArguments);
     assert.equal(replayedAppend.isError, undefined);
     assert.equal(
       await readFile(remoteFile, "utf8"),
@@ -360,10 +369,10 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
     );
 
     await waitForExit(child, 7_000);
-    assert.notEqual(
+    assert.equal(
       child.exitCode,
-      0,
-      "revoked tetherd must fail future relay authentication",
+      4,
+      "actual credential revocation must terminate with the auth-fatal exit code",
     );
   } finally {
     await clientB?.close().catch(() => undefined);
@@ -372,10 +381,78 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
       child.kill();
       await once(child, "exit").catch(() => undefined);
     }
+    await transport?.close();
     await relay.close();
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+function currentPolicyConfirmed(relay: RelayServer, deviceId: string): boolean {
+  const binding = relay.registry.getDevice(deviceId);
+  const record = relay.policyStore.getRecord(deviceId);
+  return Boolean(
+    binding && record && relay.router.isOnline(deviceId) &&
+    relay.policyStore.formatDeviceOverview(binding, record).confirmedByDevice,
+  );
+}
+
+// Test-only, loopback-bound fault injection. Never touch the production
+// gateway's revocation API merely to simulate a transient network failure.
+async function loopbackTransportFixture(upstreamUrl: string) {
+  const url = new URL(upstreamUrl);
+  assert.equal(url.protocol, "ws:");
+  assert.equal(url.hostname, "127.0.0.1");
+  const port = Number(url.port);
+  assert.ok(Number.isInteger(port) && port > 0);
+  const sockets = new Set<Socket>();
+  let accepting = true;
+  const destroyAll = () => {
+    for (const socket of sockets) socket.destroy();
+  };
+  const server = createServer((downstream) => {
+    if (!accepting) {
+      downstream.destroy();
+      return;
+    }
+    const upstream = createConnection({ host: "127.0.0.1", port });
+    sockets.add(downstream);
+    sockets.add(upstream);
+    const closePair = () => {
+      sockets.delete(downstream);
+      sockets.delete(upstream);
+      downstream.destroy();
+      upstream.destroy();
+    };
+    downstream.on("error", closePair);
+    upstream.on("error", closePair);
+    downstream.once("close", closePair);
+    upstream.once("close", closePair);
+    downstream.pipe(upstream);
+    upstream.pipe(downstream);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const listening = server.address();
+  assert.ok(listening && typeof listening !== "string");
+  url.port = String(listening.port);
+  return {
+    url: url.toString(),
+    drop() {
+      accepting = false;
+      destroyAll();
+    },
+    resume() {
+      accepting = true;
+    },
+    async close() {
+      accepting = false;
+      destroyAll();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => error ? reject(error) : resolve()),
+      );
+    },
+  };
+}
 
 async function connectRemoteClient(
   mcpUrl: string,

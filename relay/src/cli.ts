@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 
 import {
   loadClientAuth,
+  loadPortalOidcLoginConfig,
+  loadPortalDeploymentConfig,
   parseRelayArgs,
 } from "./cli-config.ts";
 import { RelayServer } from "./server.ts";
@@ -15,12 +17,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  const options = parseRelayArgs(args);
+  const options = await loadPortalDeploymentConfig(parseRelayArgs(args));
   const {
     authenticator,
     oauth,
     authLoginBridgeToken,
   } = await loadClientAuth(options.authConfig);
+  const portalOidcLogin = await loadPortalOidcLoginConfig(options, oauth);
 
   const tls =
     options.tlsCert && options.tlsKey
@@ -40,6 +43,16 @@ async function main(): Promise<void> {
     ...(tls ? { tls } : {}),
     allowInsecureLocalhost:
       options.allowInsecureLocalhost,
+    ...(options.publicOrigin
+      ? { publicOrigin: options.publicOrigin }
+      : {}),
+    trustProxyHeaders: options.trustProxyHeaders,
+    ...(options.portalPort !== undefined
+      ? { portalPort: options.portalPort }
+      : {}),
+    portalReadOnly: options.portalReadOnly,
+    ...(options.portalManaged ? { portalManaged: true } : {}),
+    ...(portalOidcLogin ? { portalOidcLogin } : {}),
   });
 
   let closing = false;
@@ -66,6 +79,15 @@ async function main(): Promise<void> {
         `tether-relay listening on ${address.httpUrl}`,
         `MCP: ${address.mcpUrl}`,
         `Device: ${address.deviceWsUrl}`,
+        ...(address.portalListenUrl
+          ? [`Portal (loopback-only): ${address.portalListenUrl}/portal`]
+          : []),
+        ...(address.portalUrl ? [`Portal: ${address.portalUrl}`] : []),
+        ...(options.portalManaged
+          ? ["Portal mode: managed owner (current device policy ACK required)"]
+          : options.portalReadOnly
+            ? ["Portal mode: read-only pilot (policy mutations disabled)"]
+            : []),
       ].join("\n") + "\n",
     );
   } catch (error) {
@@ -93,9 +115,13 @@ Options:
   --state-file <path>       Device registry state file.
   --host <host>             Bind host. Default: 127.0.0.1.
   --port <port>             Bind port. Default: 8788.
+  --portal-port <port>      Serve /portal* ONLY on this loopback-only port (main port returns 404).
+  --portal-read-only        Allow read-only portal visibility; reject all policy mutations (403).
   --tls-cert <path>         PEM certificate.
   --tls-key <path>          PEM private key.
   --allow-insecure-localhost
+  --public-origin <origin>  External browser HTTPS origin behind a trusted proxy.
+  --trust-proxy-headers     Verify X-Forwarded-Proto/Host against --public-origin.
   --help
 `;
 }

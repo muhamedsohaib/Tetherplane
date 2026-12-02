@@ -516,3 +516,124 @@ async fn search_stop_cancels_an_active_search_and_reaches_terminal_state() {
 
     panic!("cancelled search did not reach a terminal state");
 }
+
+#[tokio::test]
+async fn read_denied_after_root_revocation_and_denied_matches_filtered() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use tether_core::{
+        ErrorCode, FilesystemAccess, FilesystemMode, FilesystemRootRule, LocalPolicyBroker,
+        LocalPolicyConfig, PrincipalPermissionSet, PrincipalRole, SynchronizedDevicePolicy,
+        ToolFamily,
+    };
+
+    fn policy(root: &Path, rev: u64, deny_root: bool) -> SynchronizedDevicePolicy {
+        let rules = if deny_root {
+            vec![FilesystemRootRule {
+                path: root.to_path_buf(),
+                access: FilesystemAccess::Denied,
+            }]
+        } else {
+            vec![FilesystemRootRule {
+                path: root.to_path_buf(),
+                access: FilesystemAccess::ReadWrite,
+            }]
+        };
+        SynchronizedDevicePolicy {
+            device_id: "Leno".into(),
+            owner_account_id: "account-a".into(),
+            owner_principal_id: "human:owner".into(),
+            revision: rev,
+            updated_at_ms: 0,
+            updated_by: "human:owner".into(),
+            reason: "test".into(),
+            emergency_lockdown: false,
+            owner_policy: PrincipalPermissionSet {
+                principal_id: "human:owner".into(),
+                role: PrincipalRole::Owner,
+                profile_id: "custom".into(),
+                universal_permissions: true,
+                allowed_families: ToolFamily::all_set(),
+                denied_families: BTreeSet::new(),
+                allowed_capabilities: BTreeSet::new(),
+                denied_capabilities: BTreeSet::new(),
+                allowed_roots: vec![root.to_path_buf()],
+                denied_roots: vec![],
+                filesystem_rules: rules,
+                filesystem_mode: FilesystemMode::Restricted,
+                allow_destructive: true,
+            },
+            operator_policies: BTreeMap::new(),
+        }
+    }
+
+    let temp = fixture();
+    let broker = Arc::new(LocalPolicyBroker::new(LocalPolicyConfig::new(vec![
+        temp.path().to_path_buf(),
+    ])));
+    broker.set_synchronized_policy(Some(policy(temp.path(), 2, false)));
+    let provider = SearchProvider::with_policy(Arc::clone(&broker));
+
+    let mut start = invocation(
+        "search.start",
+        json!({
+            "root": temp.path(), "scope": "filename", "query": "alpha",
+            "regex": false, "case_sensitive": false, "include_hidden": false,
+            "max_results": 100
+        }),
+    );
+    start.principal_id = Some("human:owner".into());
+    let started = provider.execute(&start).await.unwrap();
+    let handle = started.data["handle"].as_str().unwrap().to_owned();
+    // Let the worker queue results before revocation.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    broker.set_synchronized_policy(Some(policy(temp.path(), 3, true)));
+    let mut read = invocation("search.read", json!({ "handle": handle, "max_items": 64 }));
+    read.principal_id = Some("human:owner".into());
+    let error = provider.execute(&read).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+}
+
+#[tokio::test]
+async fn sessions_are_bound_to_initiating_identity() {
+    let temp = fixture();
+    let provider = SearchProvider::new();
+    let mut start = invocation(
+        "search.start",
+        json!({
+            "root": temp.path(), "scope": "filename", "query": "alpha",
+            "regex": false, "case_sensitive": false, "include_hidden": false,
+            "max_results": 100
+        }),
+    );
+    start.principal_id = Some("operator:alice".into());
+    let started = provider.execute(&start).await.unwrap();
+    let handle = started.data["handle"].as_str().unwrap().to_owned();
+
+    // Another identity cannot read, stop, or even enumerate the session.
+    let mut bob_read = invocation(
+        "search.read",
+        json!({ "handle": handle.clone(), "max_items": 10 }),
+    );
+    bob_read.principal_id = Some("operator:bob".into());
+    let err = provider.execute(&bob_read).await.unwrap_err();
+    assert_eq!(err.code, tether_core::ErrorCode::PermissionDenied);
+
+    let mut bob_stop = invocation("search.stop", json!({ "handle": handle.clone() }));
+    bob_stop.principal_id = Some("operator:bob".into());
+    assert_eq!(
+        provider.execute(&bob_stop).await.unwrap_err().code,
+        tether_core::ErrorCode::PermissionDenied
+    );
+
+    let mut bob_list = invocation("search.list", json!({}));
+    bob_list.principal_id = Some("operator:bob".into());
+    let listed = provider.execute(&bob_list).await.unwrap();
+    assert_eq!(listed.data["sessions"].as_array().unwrap().len(), 0);
+
+    // The initiating identity retains lifecycle control.
+    let mut alice_stop = invocation("search.stop", json!({ "handle": handle }));
+    alice_stop.principal_id = Some("operator:alice".into());
+    assert!(provider.execute(&alice_stop).await.is_ok());
+}

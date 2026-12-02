@@ -99,6 +99,15 @@ impl CapabilityRouter {
         }
     }
 
+    /// Pre-dispatch authorization verdict: `None` when policy allows,
+    /// otherwise the denial envelope dispatch would return. Lets callers
+    /// that consult caches or queues evaluate current authorization
+    /// before serving a stored result.
+    #[must_use]
+    pub fn authorize(&self, invocation: &InvocationEnvelope) -> Option<ResultEnvelope> {
+        self.policy_result(invocation, Instant::now())
+    }
+
     fn policy_result(
         &self,
         invocation: &InvocationEnvelope,
@@ -109,12 +118,7 @@ impl CapabilityRouter {
             PolicyDecision::Allow => None,
             PolicyDecision::Deny { reason } => Some(error_envelope(
                 invocation,
-                CapabilityError {
-                    code: ErrorCode::PermissionDenied,
-                    message: reason,
-                    recovery_hint: None,
-                    details: json!({}),
-                },
+                policy.denial_error(invocation, reason),
                 started,
             )),
             PolicyDecision::RequireApproval {

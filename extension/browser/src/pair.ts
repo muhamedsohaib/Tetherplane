@@ -5,6 +5,8 @@ import {
 import { requestLocalPairing } from "./local-pairing.ts";
 import {
   activatePairing,
+  readBrowserConnectionState,
+  type BrowserConnectionState,
 } from "./pair-activation.ts";
 import {
   detachCurrentTab,
@@ -115,53 +117,97 @@ async function activate(
   );
 }
 
-async function pairLocally(): Promise<void> {
-  status.textContent = "";
-  pairLocalButton.disabled = true;
+let pairingBusy = false;
+let statusCheckBusy = false;
+let pairingNotice = "";
 
+function readConnectionStatus(): Promise<BrowserConnectionState> {
+  return readBrowserConnectionState((message) =>
+    chrome.runtime.sendMessage(message),
+  );
+}
+
+function displayConnectionState(state: BrowserConnectionState): void {
+  if (state === "connected") {
+    pairingNotice = "";
+    status.textContent = "Connected to local Tetherplane.";
+    pairLocalButton.textContent = "Already connected";
+    pairLocalButton.disabled = true;
+  } else {
+    pairLocalButton.textContent =
+      state === "reconnecting" ? "Retry local pairing" : "Pair with local Tetherplane";
+    pairLocalButton.disabled = pairingBusy;
+    status.textContent =
+      pairingNotice ||
+      (state === "reconnecting"
+        ? "Paired. Reconnecting..."
+        : state === "unpaired"
+          ? "Not paired."
+          : "Connection status unavailable.");
+  }
+}
+
+async function refreshConnectionStatus(): Promise<void> {
+  if (pairingBusy || statusCheckBusy) return;
+  statusCheckBusy = true;
   try {
-    const config =
-      await requestLocalPairing(
-        fetch,
-        chrome.runtime.id,
-      );
-
-    await activate(config);
-
-    status.textContent =
-      "Paired. Connecting...";
-  } catch (error) {
-    status.textContent =
-      error instanceof Error
-        ? error.message
-        : "Local pairing failed";
+    const state = await readConnectionStatus();
+    if (!pairingBusy) displayConnectionState(state);
   } finally {
-    pairLocalButton.disabled = false;
+    statusCheckBusy = false;
+  }
+}
+
+async function pairLocally(): Promise<void> {
+  if (pairingBusy) return;
+  pairingBusy = true;
+  pairingNotice = "";
+  pairLocalButton.disabled = true;
+  try {
+    const before = await readConnectionStatus();
+    if (before === "connected") return;
+    if (before === "unknown") {
+      pairingNotice = "Cannot confirm current connection. Reopen the popup and retry.";
+      return;
+    }
+    status.textContent = "Requesting local pairing...";
+    const config = await requestLocalPairing(fetch, chrome.runtime.id);
+    await activate(config);
+  } catch {
+    pairingNotice = "Local pairing unavailable. Check the bridge and retry.";
+  } finally {
+    pairingBusy = false;
+    displayConnectionState(await readConnectionStatus());
   }
 }
 
 async function pairManually(): Promise<void> {
-  status.textContent = "";
-
+  if (pairingBusy) return;
+  pairingBusy = true;
+  pairingNotice = "";
+  pairLocalButton.disabled = true;
   try {
+    const before = await readConnectionStatus();
+    if (before === "connected") return;
+    if (before === "unknown") {
+      pairingNotice = "Cannot confirm current connection. Reopen the popup and retry.";
+      return;
+    }
     await activate({
       bridge_url: bridgeUrl.value,
       launch_token: launchToken.value,
     });
-
+  } catch {
+    pairingNotice = "Manual pairing failed. Check the local configuration.";
+  } finally {
     launchToken.value = "";
-
-    status.textContent =
-      "Paired. Connecting...";
-  } catch (error) {
-    launchToken.value = "";
-
-    status.textContent =
-      error instanceof Error
-        ? error.message
-        : "Pairing failed";
+    pairingBusy = false;
+    displayConnectionState(await readConnectionStatus());
   }
 }
+
+void refreshConnectionStatus();
+setInterval(() => void refreshConnectionStatus(), 1500);
 
 async function share(): Promise<void> {
   shareStatus.textContent = "";
