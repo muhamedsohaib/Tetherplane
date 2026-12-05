@@ -95,3 +95,34 @@ test("malformed or absent S3 operation inventory never inherits legacy family op
     assert.deepEqual(browser(result).activeOperations, []);
   }
 });
+
+test("readiness evidence distinguishes missing, invalid, stale and future observations", async () => {
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [{namespace: "browser", state: "ready", operations: ["pages"]}, /missing.*timestamp/i],
+    [newBrowser("unexpected", Date.now()), /invalid.*state/i],
+    [newBrowser("ready", Number.NaN), /invalid.*timestamp/i],
+    [newBrowser("ready", Date.now() - 31_000), /expired.*30.seconds/i],
+    [newBrowser("ready", Date.now() + 60_000), /ahead.*relay clock/i],
+  ];
+  for (const [input, reason] of cases) {
+    const result = await overview({providers: [{...legacyBrowser(), ...input}], tool_families: familyReady});
+    const finding = result.unavailableCapabilities.find(p => p.name === "browser");
+    assert.equal(finding?.status, "unknown");
+    assert.match(finding?.reason ?? "", reason);
+    assert.deepEqual(browser(result).activeOperations, []);
+    assert.equal(browser(result).providerState, "unknown");
+  }
+});
+
+test("idle in-process readiness expires without new evidence and recovers on fresh evidence", async () => {
+  for (const namespace of ["device", "process", "filesystem", "batch"]) {
+    const operations = namespace === "device" ? ["status"] :
+      namespace === "process" ? ["run"] : namespace === "filesystem" ? ["info"] : ["execute"];
+    const expired = await overview({providers: [{namespace, state: "ready", observed_at: Date.now() - 31_000, operations}]});
+    const stale = expired.unavailableCapabilities.find(p => p.name === namespace);
+    assert.equal(stale?.status, "unknown");
+    const fresh = await overview({providers: [{namespace, state: "ready", observed_at: Date.now(), operations}]});
+    assert.equal(fresh.unavailableCapabilities.find(p => p.name === namespace), undefined);
+    assert.equal(fresh.confirmedByDevice, true);
+  }
+});

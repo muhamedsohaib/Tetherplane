@@ -246,24 +246,41 @@ const CATALOG: Record<string, JsonSchema> = {
   }),
 };
 
+// Static adapter vocabulary is not evidence of a device grant or provider readiness.
 export function lookupOperationSchema(
   namespace: string,
   operation: string,
 ): JsonSchema | null {
-  const key = normalizeKey(namespace, operation);
-  return CATALOG[key] ?? null;
+  if (namespace === "device" && operation === "schema") {
+    return objectSchema(["namespace"], { namespace: string, operation: string });
+  }
+  const key = canonicalCapability(namespace, operation);
+  return Object.hasOwn(CATALOG, key) ? CATALOG[key]! : null;
 }
 
 export function listSchemaOperations(namespace: string): string[] {
-  const canonicalNamespace =
-    namespace === "files" ? "filesystem" : namespace;
-  return Object.keys(CATALOG)
-    .filter((key) => key.startsWith(`${canonicalNamespace}.`))
-    .map((key) => key.slice(canonicalNamespace.length + 1))
-    .sort();
+  const operations: string[] = [];
+  for (const key of Object.keys(CATALOG)) {
+    const [prefix, operation] = key.split(".") as [string, string];
+    if (namespace === "files") {
+      if (prefix === "filesystem") operations.push(operation);
+      if (prefix === "search") {
+        operations.push(operation === "start" ? "search" : `search_${operation}`);
+      }
+    } else if (namespace === "device" && (prefix === "job" || prefix === "audit")) {
+      operations.push(`${prefix}_${operation}`);
+    } else if (prefix === namespace) {
+      operations.push(operation);
+    }
+  }
+  if (namespace === "device") operations.push("schema");
+  if (namespace === "browser") operations.push("list_tabs");
+  return operations.sort();
 }
 
-function normalizeKey(namespace: string, operation: string): string {
+// Shared by schema lookup and translation to prevent alias drift. Unknown
+// operations still translate for internal callers; the MCP boundary rejects them.
+export function canonicalCapability(namespace: string, operation: string): string {
   if (namespace === "device" && operation.startsWith("job_")) {
     return `job.${operation.slice("job_".length)}`;
   }
@@ -271,15 +288,15 @@ function normalizeKey(namespace: string, operation: string): string {
     return `audit.${operation.slice("audit_".length)}`;
   }
   if (namespace === "files") {
-    if (operation.startsWith("search")) {
-      const searchOperation =
-        operation === "search"
-          ? "start"
-          : operation.replace(/^search_/, "");
-      return `search.${searchOperation}`;
+    switch (operation) {
+      case "search": return "search.start";
+      case "search_read": return "search.read";
+      case "search_stop": return "search.stop";
+      case "search_list": return "search.list";
+      default: return `filesystem.${operation}`;
     }
-    return `filesystem.${operation}`;
   }
-
+  // Existing compatibility alias; authorization always sees browser.pages.
+  if (namespace === "browser" && operation === "list_tabs") return "browser.pages";
   return `${namespace}.${operation}`;
 }

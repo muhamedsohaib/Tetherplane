@@ -11,6 +11,7 @@ import {
   lookupOperationSchema,
   listSchemaOperations,
 } from "./schema-catalog.ts";
+import { compactOperationError, compactToolDescription } from "./operation-discovery.ts";
 import {
   translateAgentResult,
   translateCompactCall,
@@ -59,7 +60,7 @@ export function createCompactMcpServer(
     server.registerTool(
       name,
       {
-        description: `Tetherplane ${name} operations`,
+        description: compactToolDescription(name),
         inputSchema: commonInputSchema,
         ...(options.oauthScopes ? { _meta: { securitySchemes: [{ type: "oauth2", scopes: options.oauthScopes }] } } : {}),
       },
@@ -67,6 +68,11 @@ export function createCompactMcpServer(
         const compactInput = input as CompactToolInput;
         if (name === "device" && compactInput.op === "schema") {
           return schemaLookupResult(compactInput.args);
+        }
+
+        const error = compactOperationError(name, compactInput.op);
+        if (error) {
+          return localToolError(error.code, error.message, error.recovery_hint, error.details);
         }
 
         const invocation = translateCompactCall(
@@ -88,7 +94,7 @@ export function createCompactMcpServer(
     server.server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: TOOL_NAMES.map(name => ({
         name,
-        description: `Tetherplane ${name} operations`,
+        description: compactToolDescription(name),
         inputSchema: z.toJSONSchema(commonInputSchema, { io: "input" }) as { type: "object" },
         securitySchemes,
         _meta: { securitySchemes },
@@ -106,13 +112,23 @@ function schemaLookupResult(
   const operation =
     typeof args?.operation === "string" ? args.operation : null;
 
-  if (!namespace || !operation) {
+  if (!namespace || (args?.operation !== undefined && !operation)) {
     return localToolError(
       "invalid_arguments",
-      "device schema requires string args.namespace and args.operation",
+      "device schema requires a nonempty string args.namespace; args.operation is optional",
       null,
       {},
     );
+  }
+
+  if (operation === null) {
+    const known_operations = listSchemaOperations(namespace);
+    if (!known_operations.length) {
+      return localToolError("invalid_arguments", `Unknown schema namespace ${namespace.slice(0, 128)}`,
+        "Use a compact tool name or a canonical namespace", { known_tools: [...TOOL_NAMES] });
+    }
+    const structuredContent = { namespace, known_operations, catalog_only: true };
+    return { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
   }
 
   const schema = lookupOperationSchema(namespace, operation);
@@ -120,11 +136,12 @@ function schemaLookupResult(
     return localToolError(
       "invalid_arguments",
       `schema is unavailable for ${namespace}.${operation}`,
-      "request one of the available operations for this namespace",
+      "Request one of the known operations for this namespace; these names do not imply device permission.",
       {
         namespace,
         operation,
         available_operations: listSchemaOperations(namespace),
+        catalog_only: true,
       },
     );
   }
