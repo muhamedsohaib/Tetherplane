@@ -299,15 +299,27 @@ async function proveBatch(client: Client, root: string) {
 }
 
 async function proveUnavailableProviders(client: Client) {
-  for (const name of ["browser", "desktop"] as const) {
-    const result = await call(client, name, {
-      op: "capabilities",
-      args: {},
-    });
-    assert.equal(result.isError, true);
-    const error = structured(result).error as Record<string, unknown>;
-    assert.equal(error.code, "capability_unavailable");
-    assert.match(String(error.message), /not installed|unavailable/i);
+  // Capabilities are queried on device, never by inventing provider operations.
+  const capabilities = await call(client, "device", { op: "capabilities", args: {} });
+  assert.equal(capabilities.isError, undefined);
+  const providers = structured(capabilities).providers as Array<Record<string, unknown>>;
+  for (const [name, op] of [["browser", "status"], ["desktop", "private_clipboard_get"]] as const) {
+    const provider = providers.find(entry => entry.namespace === name);
+    assert.ok(provider, `${name} readiness must be reported`);
+    if (name === "browser" || process.platform !== "win32") {
+      assert.equal(provider.available, false, `${name} fixture unexpectedly available`);
+    }
+    const result = await call(client, name, { op, args: {} });
+    if (provider.available === false) {
+      assert.equal(result.isError, true);
+      const error = structured(result).error as Record<string, unknown>;
+      assert.equal(error.code, "capability_unavailable");
+      assert.match(String(error.message), /not installed|unavailable|requires a Windows host/i);
+    } else {
+      // Windows may provide native desktop UIA; this probe only reads the
+      // test agent's private clipboard, never the human desktop or OS clipboard.
+      assert.equal(result.isError, undefined);
+    }
   }
 }
 

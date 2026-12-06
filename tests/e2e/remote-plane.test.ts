@@ -59,7 +59,9 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
     principalFile,
     JSON.stringify(
       {
-        principal_id: "service:remote-device",
+        // The local profile is a ceiling for this exact authenticated owner.
+        // Relay ingress must reject a different bound principal, not rewrite it.
+        principal_id: "human:account-a",
         authentication: "local_process_binding",
         allowed_devices: ["Leno"],
         allowed_capabilities: [
@@ -218,7 +220,7 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
         },
       },
     });
-    assert.equal(writeResult.isError, undefined);
+    assert.equal(writeResult.isError, undefined, JSON.stringify((writeResult.structuredContent as Record<string, unknown> | undefined)?.error ?? null));
 
     const readResult = await clientA.callTool({
       name: "files",
@@ -322,7 +324,7 @@ for (const authMode of ["static", "oidc"] as const) test(`${authMode} black-box 
     assert.ok(writeAudit);
     assert.equal(
       writeAudit.principal_id,
-      "service:remote-device",
+      "human:account-a",
     );
     assert.equal(writeAudit.actor.id, "client-a");
 
@@ -490,7 +492,7 @@ async function connectRemoteClient(
       assert.ok(denied._meta?.["mcp/www_authenticate"]);
       linked = true;
       const authorized = await client.callTool({ name: "device", arguments: { op: "status", device: "Leno" } });
-      assert.equal(authorized.isError, undefined);
+      assert.equal(authorized.isError, undefined, JSON.stringify((authorized.structuredContent as Record<string, unknown> | undefined)?.error ?? null));
       assert.equal(transport.sessionId, session);
     } catch (error) {
       await client.close();

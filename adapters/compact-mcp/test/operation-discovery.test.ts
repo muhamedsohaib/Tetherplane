@@ -11,6 +11,24 @@ test("discovery includes compact search and job operations", () => {
   assert.ok(catalog.listSchemaOperations("device").includes("schema"));
 });
 
+test("reserved destructive capability reaches existing approval policy but is not advertised as executable", async () => {
+  const { compactOperationError } = await import("../src/operation-discovery.ts");
+  assert.equal(catalog.lookupOperationSchema("files", "delete"), null, "reserved policy entries must not become executable-provider schemas");
+  assert.ok(!catalog.listSchemaOperations("files").includes("delete"));
+  assert.equal(compactOperationError("files", "delete"), null);
+  assert.equal(translateCompactCall("files", { op: "delete" }).capability, "filesystem.delete");
+  assert.ok(compactOperationError("files", "erase"));
+});
+
+test("provider capability probes direct callers to the device catalog", async () => {
+  const { compactOperationError } = await import("../src/operation-discovery.ts");
+  for (const tool of ["browser", "desktop"] as const) {
+    const error = compactOperationError(tool, "capabilities");
+    assert.equal(error?.code, "invalid_arguments");
+    assert.ok(error?.details.suggested_operations.some(s => s.tool === "device" && s.op === "capabilities"));
+  }
+});
+
 test("legacy translation helper retains its operation-only contract", () => {
   assert.equal(canonicalOperation("browser", "list_tabs"), "pages");
   assert.equal(canonicalOperation("process", "run"), "run");

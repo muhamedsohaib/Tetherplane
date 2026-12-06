@@ -15,6 +15,10 @@ export function compactToolDescription(tool: CompactToolName): string {
 
 export function compactOperationError(tool: CompactToolName, operation: string) {
   if (lookupOperationSchema(tool, operation)) return null;
+  // A legacy request for this reserved destructive capability must still
+  // receive the local broker's approval/denial. There is no delete provider
+  // or advertised schema. Do not generalize this exception to unknown ops.
+  if (tool === "files" && operation === "delete") return null;
 
   const suggested_operations: OperationSuggestion[] = [];
   const suggest = (target: CompactToolName, op: string) => {
@@ -39,6 +43,8 @@ export function compactOperationError(tool: CompactToolName, operation: string) 
     suggest("process", "run");
   } else if (tool === "batch" && bareOperation === "run") {
     suggest("batch", "execute");
+  } else if ((tool === "browser" || tool === "desktop") && bareOperation === "capabilities") {
+    suggest("device", "capabilities");
   } else if (tool === "desktop" && bareOperation === "status") {
     suggest("device", "status");
     suggest("device", "capabilities");
