@@ -136,7 +136,7 @@ test("callTool preserves machine-readable capability errors and policy metadata"
   try {
     const result = await client.callTool({
       name: "browser",
-      arguments: { op: "inspect", args: {} },
+      arguments: { op: "pages", args: {} },
     });
 
     assert.equal(result.isError, true);

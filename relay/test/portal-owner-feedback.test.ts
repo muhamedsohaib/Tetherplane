@@ -91,3 +91,16 @@ test("modal supports Escape/backdrop dismissal and mobile enforces 44px touch ta
   );
   assert.doesNotMatch(html, /<img\b|<svg\b/i);
 });
+
+test("provider warning headings distinguish unverified telemetry from confirmed failure", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const html = renderControlPortalHtml();
+  const start = html.indexOf("function providerAlertHeading(u)");
+  const end = html.indexOf("function renderOverview(data)", start);
+  assert.ok(start >= 0 && end > start, "readiness heading renderer missing");
+  const heading = runInNewContext(html.slice(start, end) + "\nproviderAlertHeading;", {}) as
+    (entry: {name: string; status: string}) => string;
+  assert.equal(heading({name: "process", status: "unknown"}), "process readiness unverified: ");
+  assert.equal(heading({name: "desktop", status: "unauthorized"}), "desktop access restricted: ");
+  assert.equal(heading({name: "browser", status: "disconnected"}), "browser unavailable: ");
+});

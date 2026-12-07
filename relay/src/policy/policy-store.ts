@@ -1819,17 +1819,30 @@ export class PolicyStore {
     const readinessNow = Date.now();
     const hasReadiness = (entry: Record<string, unknown>): boolean =>
       Object.prototype.hasOwnProperty.call(entry, "state");
-    const readinessState = (entry: Record<string, unknown>): string | null => {
-      if (!hasReadiness(entry)) return null;
+    const readinessProblem = (entry: Record<string, unknown>): string | null => {
       const state = entry.state;
       const observedAt = entry.observed_at;
       if (typeof state !== "string" ||
-          !["ready", "degraded", "disconnected", "unauthorized", "recovering"].includes(state) ||
-          typeof observedAt !== "number" || !Number.isSafeInteger(observedAt) ||
-          observedAt < readinessNow - 30_000 || observedAt > readinessNow + 5_000) {
-        return "unknown";
+          !["ready", "degraded", "disconnected", "unauthorized", "recovering"].includes(state)) {
+        return "Invalid readiness state; waiting for valid device evidence";
       }
-      return state;
+      if (observedAt === undefined) {
+        return "Missing readiness timestamp; waiting for device evidence";
+      }
+      if (typeof observedAt !== "number" || !Number.isSafeInteger(observedAt)) {
+        return "Invalid readiness timestamp; waiting for valid device evidence";
+      }
+      if (observedAt > readinessNow + 5_000) {
+        return "Readiness timestamp is ahead of the relay clock by more than 5 seconds; check time synchronization";
+      }
+      if (observedAt < readinessNow - 30_000) {
+        return "Readiness observation expired (older than 30 seconds); waiting for fresh device evidence";
+      }
+      return null;
+    };
+    const readinessState = (entry: Record<string, unknown>): string | null => {
+      if (!hasReadiness(entry)) return null;
+      return readinessProblem(entry) === null ? String(entry.state) : "unknown";
     };
     const providerAvailability = (entry: Record<string, unknown>): boolean | null => {
       // Explicit negative legacy evidence still wins. A new observation
@@ -1865,7 +1878,7 @@ export class PolicyStore {
               ? p.status
               : "unavailable",
           reason: state === "unknown"
-            ? "Readiness observation is missing, stale, invalid or ahead of the relay clock"
+            ? readinessProblem(p) ?? "Readiness evidence unverified"
             : typeof p.reason === "string"
               ? p.reason
               : typeof p.unavailable_reason === "string"

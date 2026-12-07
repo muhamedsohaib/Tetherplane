@@ -70,3 +70,23 @@ test("unknown filesystem policy does not imply deny-all", () => {
   assert.match(text, /Filesystem access mode not reported/);
   assert.doesNotMatch(text, /All folders are currently blocked|Requested: block all folders|Device confirms the requested filesystem mode/);
 });
+
+test("ineffective folder grant does not falsely attribute the denial to the launch boundary", () => {
+  const root = "D:\\SyntheticData";
+  for (const launchCeiling of [[root], ["C:\\OtherSyntheticData"]]) {
+    const text = renderModeText(device("restricted", {}, {
+      launchCeiling,
+      requested: [{path: root, access: "read_write", status: "outside_local_ceiling"}],
+      requiresLocalExpansion: [root],
+    }));
+    assert.match(text, /Saved but not effective on synthetic-test/);
+    assert.match(text, /local principal/);
+    assert.match(text, /denied ancestor or path resolution/);
+    assert.match(text, /do not widen the launch boundary/);
+    assert.doesNotMatch(text, /is outside the device's launch boundary/);
+    assert.doesNotMatch(text, /with the folder added to its --allow list/);
+  }
+  const text = renderModeText(device("restricted", {}, {launchCeiling: [root],
+    requested: [{path: root, access: "read_write", status: "effective"}], requiresLocalExpansion: []}));
+  assert.doesNotMatch(text, /Saved but not effective on/);
+});

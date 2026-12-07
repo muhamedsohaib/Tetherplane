@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 
 import type { InvocationEnvelope } from "@tetherplane/protocol";
 
+import { canonicalCapability } from "./schema-catalog.ts";
+
 export type CompactToolName =
   | "device"
   | "files"
@@ -48,40 +50,11 @@ export function translateCompactCall(
   };
 }
 
-function canonicalCapability(
-  tool: CompactToolName,
-  operation: string,
-): string {
-  if (tool === "device" && operation.startsWith("job_")) {
-    return `job.${operation.slice("job_".length)}`;
-  }
-  if (tool === "device" && operation.startsWith("audit_")) {
-    return `audit.${operation.slice("audit_".length)}`;
-  }
-
-  if (tool === "files") {
-    switch (operation) {
-      case "search":
-        return "search.start";
-      case "search_read":
-        return "search.read";
-      case "search_stop":
-        return "search.stop";
-      case "search_list":
-        return "search.list";
-      default:
-        return `filesystem.${operation}`;
-    }
-  }
-
-  // Compatibility alias: models habitually ask for `list_tabs`; the
-  // canonical browser operation is `pages`. Compatibility belongs at
-  // the adapter boundary, before policy checks.
-  if (tool === "browser" && operation === "list_tabs") {
-    return "browser.pages";
-  }
-
-  return `${tool}.${operation}`;
+// Preserve the operation-only helper for existing internal consumers.
+// Capability resolution and authorization still use the shared canonical catalog.
+export function canonicalOperation(namespace: string, operation: string): string {
+  if (namespace === "browser" && operation === "list_tabs") return "pages";
+  return operation;
 }
 
 export function translateAgentResult(
@@ -100,9 +73,12 @@ export function translateAgentResult(
     };
   }
 
-  const structuredContent: Record<string, unknown> = {
-    error: result.error,
-  };
+  // Retain routing and policy decisions; clarify only this exact unknown-device error.
+  const error = result.error?.code === "capability_unavailable" &&
+    result.error.message === "requested device is unknown" && !result.error.recovery_hint
+    ? { ...result.error, recovery_hint: "Device identifiers are case-sensitive. Use the exact registered identifier from the authorized owner portal or owner, then check device status. Do not change permissions or guess another identifier." }
+    : result.error;
+  const structuredContent: Record<string, unknown> = { error };
   if (result.policy !== null) {
     structuredContent.policy = result.policy;
   }

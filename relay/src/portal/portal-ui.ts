@@ -2282,7 +2282,7 @@ const PORTAL_SCRIPT = `
         effective: "Effective on device",
         pending_ack: "Requested — waiting for device",
         requested_offline: "Requested — device offline",
-        outside_local_ceiling: "Needs local approval on device",
+        outside_local_ceiling: "Saved — not effective on device",
         unsupported_agent: "Agent update required",
       };
 
@@ -2381,10 +2381,11 @@ const PORTAL_SCRIPT = `
         if (needsExpansion.length > 0) {
           wrap.appendChild(createEl("div", {
             className: "fs-warn",
-            text: "Needs local approval on " + dev.deviceId + ": " + needsExpansion.join(", ") +
-              " is outside the device's launch boundary. The grant is saved and shown here, but it takes " +
-              "effect only after the owner widens the boundary locally on the device (restart the agent " +
-              "with the folder added to its --allow list). The dashboard cannot widen it remotely.",
+            text: "Saved but not effective on " + dev.deviceId + ": " + needsExpansion.join(", ") +
+              ". The agent reports a local policy conflict. The launch boundary, a local principal " +
+              "profile, a denied ancestor or path resolution may be responsible. Inspect the specific " +
+              "restriction locally before changing any roots; do not widen the launch boundary " +
+              "merely because a saved grant is ineffective. The dashboard cannot override local policy.",
           }));
         }
         if (fs.evidenceState === "mode_mismatch") {
@@ -2462,6 +2463,12 @@ const PORTAL_SCRIPT = `
         ]);
         if (openFilesystemDevices.has(dev.deviceId)) details.open = true;
         return details;
+      }
+
+      function providerAlertHeading(u) {
+        if (u.status === "unknown") return u.name + " readiness unverified: ";
+        if (u.status === "unauthorized") return u.name + " access restricted: ";
+        return u.name + " unavailable: ";
       }
 
       function renderOverview(data) {
@@ -2675,7 +2682,7 @@ const PORTAL_SCRIPT = `
             dev.unavailableCapabilities.forEach(function (u) {
               unavailBanner.appendChild(
                 createEl("div", { className: "unavailable-item" }, [
-                  createEl("strong", { text: u.name + " unavailable: " }),
+                  createEl("strong", { text: providerAlertHeading(u) }),
                   String(u.reason || "Provider unavailable"),
                 ]),
               );
