@@ -149,29 +149,44 @@ test("restart loads saved policy before routing and holds until current-generati
 });
 test("a failed current-generation acknowledgement save cannot authorize a request", async () => {
   await withFixture(async f => {
-    const router = new DeviceRouter({registry: f.registry, policyStore: f.store, timeoutMs: 25});
+    // This fixture verifies the persistence gate, not ACK expiry. Keep the
+    // quick invocation timeout separate from the finite ACK deadline so slow
+    // Windows fixture I/O cannot retire the connection before the assertion.
+    // device-resync.test.ts separately exercises durable-ACK deadline expiry.
+    const router = new DeviceRouter({registry: f.registry, policyStore: f.store, timeoutMs: 25, policyAckTimeoutMs: 5_000});
     const sent: RelayToDeviceMessage[] = [];
     const connection = router.connectDevice({accountId, deviceId, send: async message => {sent.push(message);}});
-    connection.receive({type: "device_hello", deviceId, appliedPolicyRevision: 1});
-    await router.drainControl();
-    const revision = (await f.mutate({revokeFamilies: ["process"]})).desiredRevision;
-    // Operational probe: safe discovery is explicitly permitted without
-    // acknowledgement, so only an operational call proves the hold.
-    const invocation: InvocationEnvelope = {
-      protocol_version: "1.0", request_id: "fixture", device_id: deviceId, principal_id: null, job_id: null,
-      capability: "filesystem.list", arguments: {}, actor: {id: identity.clientId, kind: "ai_client"},
-      session_id: null, response_mode: "compact", idempotency_key: null, preconditions: [], expectations: [],
-    };
-    f.fail("EIO");
-    connection.receive({type: "policy_ack", deviceId, revision, currentRevision: revision, applied: true});
-    await router.drainControl();
-    assert.match((await router.call(identity, invocation)).error?.message ?? "", /sync pending/i);
-    assert.equal(sent.filter(m => m.type === "invoke").length, 0);
-    f.fail(null);
-    connection.receive({type: "policy_ack", deviceId, revision, currentRevision: revision, applied: true});
-    await router.drainControl();
-    await router.call(identity, invocation);
-    assert.equal(sent.filter(m => m.type === "invoke").length, 1);
+    try {
+      connection.receive({type: "device_hello", deviceId, appliedPolicyRevision: 1});
+      await router.drainControl();
+      const revision = (await f.mutate({revokeFamilies: ["process"]})).desiredRevision;
+      // Operational probe: safe discovery is explicitly permitted without
+      // acknowledgement, so only an operational call proves the hold.
+      const invocation: InvocationEnvelope = {
+        protocol_version: "1.0", request_id: "fixture", device_id: deviceId, principal_id: null, job_id: null,
+        capability: "filesystem.list", arguments: {}, actor: {id: identity.clientId, kind: "ai_client"},
+        session_id: null, response_mode: "compact", idempotency_key: null, preconditions: [], expectations: [],
+      };
+      f.fail("EIO");
+      // Deliberately exceed the route timeout while retaining the distinct
+      // ACK deadline; receipt alone must never authorize the invocation.
+      f.gate(async () => {await new Promise<void>(resolve => setTimeout(resolve, 110));});
+      connection.receive({type: "policy_ack", deviceId, revision, currentRevision: revision, applied: true});
+      await router.drainControl();
+      assert.equal(router.isOnline(deviceId), true);
+      const held = await router.call(identity, invocation);
+      assert.equal(held.error?.code, "timeout");
+      assert.match(held.error?.message ?? "", /sync pending/i);
+      assert.equal(sent.filter(m => m.type === "invoke").length, 0);
+      f.gate(null);
+      f.fail(null);
+      connection.receive({type: "policy_ack", deviceId, revision, currentRevision: revision, applied: true});
+      await router.drainControl();
+      await router.call(identity, invocation);
+      assert.equal(sent.filter(m => m.type === "invoke").length, 1);
+    } finally {
+      connection.disconnect();
+    }
   });
 });
 
