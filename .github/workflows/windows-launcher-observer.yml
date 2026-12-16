@@ -1,0 +1,35 @@
+name: Windows launcher independent observer
+on:
+  push:
+    branches:
+      - lab/windows-launcher-observer-20261216
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-artifact-observer:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-launcher-engineering-candidate
+          run-id: 49770050857
+          github-token: ${{ github.token }}
+          path: exact-candidate
+      - name: Verify exact artifact identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $m = Get-Content exact-candidate/manifest.json -Raw | ConvertFrom-Json
+          $h = (Get-FileHash exact-candidate/tetherd-agentw.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($h -ne '6028ad2b79aa0af272e9aa0e2c818671bb6623b67b003e71562d48550a21563c' -or $m.agent_sha256 -ne $h -or $m.source_commit -ne 'd9ba85205b0548bb32abf4f587c74b06bba43285') { throw 'Candidate identity mismatch' }
+      - name: Independent desktop event positive control and scoped candidate
+        run: |
+          python -m py_compile tests/release/windows-launcher-observer.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/release/windows-launcher-observer.py drive observer-evidence exact-candidate/tetherd-agentw.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
