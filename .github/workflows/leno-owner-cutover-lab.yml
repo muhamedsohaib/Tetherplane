@@ -1,8 +1,8 @@
-name: Isolated exact owner-group-DACL transaction qualification
+name: Isolated inheritance-preserving DACL transaction qualification
 on:
   push:
     branches:
-      - lab/leno-exact-acl-20261216
+      - lab/leno-dacl-inheritance-20261216
 permissions:
   contents: read
 jobs:

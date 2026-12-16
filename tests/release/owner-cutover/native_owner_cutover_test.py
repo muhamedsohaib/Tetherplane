@@ -30,6 +30,26 @@ def synthetic_archive(exe):
     return stream.getvalue()
 
 
+def dacl_fixture_matrix(api, root):
+    # Exercise real same-parent ACL inheritance and an explicitly protected
+    # file. Never require an artificial inheritance mismatch to be accepted.
+    import win32security as sec
+    fixture=root/'dacl-matrix';fixture.mkdir()
+    rows=[]
+    for mode in ('inherited','protected'):
+        src=fixture/(mode+'.original');dst=fixture/(mode+'.stage')
+        src.write_bytes(b'fixture')
+        if mode=='protected':
+            sd=sec.GetFileSecurity(str(src),7)
+            dacl=sd.GetSecurityDescriptorDacl()
+            sec.SetNamedSecurityInfo(str(src),1,0x80000004,None,None,dacl,None)
+        original=api.acl(src)
+        m.copy_bytes_pinned(api,b'new-fixture',dst,src,m.digest_bytes(b'new-fixture'))
+        require(api.acl(dst)==original and api.acl(src)==original,'native ACL fixture mismatch')
+        rows.append(dict(mode=mode,exact=True,source_control=sec.GetFileSecurity(str(src),7).GetSecurityDescriptorControl()[0]))
+    return rows
+
+
 def distinct_fixture_owner(api, path, scratch):
     # Exercise the production failure: new elevated-created file vs original
     # owned by a different SID that the same authenticated token may assign.
@@ -140,6 +160,7 @@ def parent(root,old,new):
     report={'scope':'synthetic disposable Windows CI task; no live device, no real credentials','status':'INCONCLUSIVE','cases':[]}
     try:
         api=m.Windows();require(m.console_clean(api.console()),'GUI parent not console-free')
+        report['dacl_matrix']=dacl_fixture_matrix(api,root)
         for mode in ['no_apply','profile_after_backup','profile_after_install','rollback','accepted']:
             report['cases'].append(scenario(api,root,old,new,mode))
         report['status']='NATIVE_OWNER_TRANSACTION_FIXTURES_PASS'

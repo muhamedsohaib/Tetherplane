@@ -12,30 +12,48 @@ class FilesAPI:
 
 
 class OwnerCutoverTests(unittest.TestCase):
-    def test_acl_clone_copies_only_differing_owner_and_group(self):
-        from types import SimpleNamespace
+    def test_acl_clone_preserves_matching_inherited_dacl(self):
         class SD:
             def __init__(self, owner, group, dacl):
                 self.parts={1:owner,2:group,4:dacl}
-            def GetSecurityDescriptorControl(self):return (0x1000,1)
+            def GetSecurityDescriptorControl(self):return (0x8404,1)
+            def GetSecurityDescriptorDacl(self):return self.parts[4]
         class Security:
-            def __init__(self,owner_diff,group_diff):
+            def __init__(self,od,gd,dd,force_fallback=False):
                 self.src=SD('source-owner','source-group','source-dacl')
-                self.dst=SD('other-owner' if owner_diff else 'source-owner','other-group' if group_diff else 'source-group','other-dacl')
-                self.calls=[]
+                self.dst=SD('other-owner' if od else 'source-owner','other-group' if gd else 'source-group','other-dacl' if dd else 'source-dacl')
+                self.calls=[];self.force_fallback=force_fallback
             def GetFileSecurity(self,path,flags):return self.src if path=='src' else self.dst
             def ConvertSecurityDescriptorToStringSecurityDescriptor(self,sd,version,flags):
                 return '|'.join(sd.parts[k] for k in (1,2,4) if flags&k)
             def SetFileSecurity(self,path,flags,sd):
-                self.calls.append((path,flags))
+                self.calls.append(('set',path,flags))
                 for k in (1,2,4):
                     if flags&k:self.dst.parts[k]=sd.parts[k]
-        for od,gd in ((False,False),(True,False),(False,True),(True,True)):
+            def SetNamedSecurityInfo(self,path,kind,flags,owner,group,dacl,sacl):
+                self.calls.append(('named',path,flags))
+                if not self.force_fallback:self.dst.parts[4]=dacl
+        for od,gd,dd,fallback in ((False,False,False,False),(True,False,False,False),(False,True,False,False),(True,True,True,False),(False,False,True,True)):
             api=object.__new__(m.Windows)
-            api.sec=Security(od,gd);api.security_flags=7
+            api.sec=Security(od,gd,dd,fallback);api.security_flags=7
             api.clone_acl('src','dst')
             self.assertEqual(api.acl('src'),api.acl('dst'))
-            self.assertEqual(api.sec.calls,[('dst',0x80000004|(1 if od else 0)|(2 if gd else 0))])
+            expected=[]
+            if od or gd:expected.append(('set','dst',(1 if od else 0)|(2 if gd else 0)))
+            if dd:expected.append(('named','dst',0x20000004))
+            if fallback:expected.append(('set','dst',4))
+            self.assertEqual(api.sec.calls,expected)
+
+    def test_acl_failure_never_writes_stage_payload(self):
+        class RefusingAPI(FilesAPI):
+            def clone_acl(self,src,dst):raise m.GateError('security mismatch')
+        with tempfile.TemporaryDirectory() as d:
+            source=Path(d)/'original';source.write_bytes(b'original')
+            stage=Path(d)/'stage'
+            with self.assertRaises(m.GateError):
+                m.copy_bytes_pinned(RefusingAPI(),b'candidate',stage,source,m.digest_bytes(b'candidate'))
+            self.assertEqual(stage.read_bytes(),b'')
+            self.assertEqual(source.read_bytes(),b'original')
 
     def test_archive_exact(self):
         p=Path(__file__).parent.parent/'TP-Leno-launcher-candidate-d9ba8520.zip'

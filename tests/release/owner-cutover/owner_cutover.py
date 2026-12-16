@@ -230,22 +230,42 @@ class Windows:
         return self.sec.ConvertSecurityDescriptorToStringSecurityDescriptor(sd,1,self.security_flags)
 
     def clone_acl(self,src,dst):
+        # Only fresh transaction-owned stages/fixtures reach this method.
+        # Never modify source security, enable privileges or accept an approximation.
+        require(not same_path(src,dst),'source and destination coincide')
         sd=self.sec.GetFileSecurity(str(src),self.security_flags)
-        control=sd.GetSecurityDescriptorControl()[0]
-        # The destination is a fresh, transaction-owned stage/fixture. Copy the
-        # original owner/group only when different, with existing token rights.
-        # Never alter the source security descriptor or enable token privileges.
-        before=self.sec.GetFileSecurity(str(dst),self.security_flags)
+        source=self.acl(src)
+        if source==self.acl(dst):
+            return
         def component(descriptor,flag):
             return self.sec.ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor,1,flag)
-        flags=4|(0x80000000 if control&0x1000 else 0x20000000)
-        for flag in (1,2):
-            if component(sd,flag)!=component(before,flag):
-                flags|=flag
-        self.sec.SetFileSecurity(str(dst),flags,sd)
+        def differs():
+            actual=self.sec.GetFileSecurity(str(dst),self.security_flags)
+            return [flag for flag in (1,2,4) if component(sd,flag)!=component(actual,flag)]
+        # A newly created same-parent file may already have the exact inherited
+        # DACL. Changing it unnecessarily can recalculate inheritance.
+        diff=differs()
+        identity=sum(flag for flag in (1,2) if flag in diff)
+        if identity:
+            self.sec.SetFileSecurity(str(dst),identity,sd)
+        if source==self.acl(dst):
+            return
+        # Use the file-system security API and the original inheritance mode.
+        if 4 in differs():
+            control=sd.GetSecurityDescriptorControl()[0]
+            flags=4|(0x80000000 if control&0x1000 else 0x20000000)
+            self.sec.SetNamedSecurityInfo(str(dst),1,flags,None,None,sd.GetSecurityDescriptorDacl(),None)
+        if source==self.acl(dst):
+            return
+        # SetFileSecurity without inheritance-transition flags is a second
+        # bounded copy attempt on the same empty fixture, not on a live file.
+        # Keep the original descriptor, including ACE order and control bits.
+        diff=differs()
+        if 4 in diff:
+            self.sec.SetFileSecurity(str(dst),4,sd)
         actual=self.sec.GetFileSecurity(str(dst),self.security_flags)
         diff=[label for flag,label in ((1,'owner'),(2,'group'),(4,'dacl')) if component(sd,flag)!=component(actual,flag)]
-        require(not diff and self.acl(src)==self.acl(dst),'exact staged security mismatch: '+','.join(diff or ['descriptor']))
+        require(not diff and source==self.acl(dst),'exact staged security mismatch: '+','.join(diff or ['descriptor'])+'; source control='+hex(sd.GetSecurityDescriptorControl()[0])+'; stage control='+hex(actual.GetSecurityDescriptorControl()[0]))
 
     def processes(self,live):
         live=Path(live)
@@ -277,9 +297,14 @@ def file_pin(api,path):
 
 
 def copy_bytes_pinned(api,data,dst,acl_source,expected):
+    # Qualify the empty destination before writing binary/profile bytes.
     with Path(dst).open('xb') as f:
-        f.write(data);f.flush();os.fsync(f.fileno())
+        f.flush();os.fsync(f.fileno())
     api.clone_acl(acl_source,dst)
+    require(api.acl(dst)==api.acl(acl_source),'empty stage security mismatch')
+    with Path(dst).open('r+b') as f:
+        require(os.fstat(f.fileno()).st_size==0,'nonempty concurrent stage')
+        f.write(data);f.flush();os.fsync(f.fileno())
     require(file_pin(api,dst)==(expected,api.acl(acl_source)),'stage digest/ACL mismatch')
 
 
