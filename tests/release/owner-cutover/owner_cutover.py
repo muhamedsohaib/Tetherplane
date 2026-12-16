@@ -254,7 +254,9 @@ class Windows:
         if 4 in differs():
             control=sd.GetSecurityDescriptorControl()[0]
             flags=4|(0x80000000 if control&0x1000 else 0x20000000)
-            self.sec.SetNamedSecurityInfo(str(dst),1,flags,None,None,sd.GetSecurityDescriptorDacl(),None)
+            # pywin32's SECURITY_INFORMATION argument is parsed as signed C long.
+            signed_flags=flags if flags<0x80000000 else flags-0x100000000
+            self.sec.SetNamedSecurityInfo(str(dst),1,signed_flags,None,None,sd.GetSecurityDescriptorDacl(),None)
         if source==self.acl(dst):
             return
         # SetFileSecurity without inheritance-transition flags is a second

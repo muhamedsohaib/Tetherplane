@@ -42,7 +42,7 @@ def dacl_fixture_matrix(api, root):
         if mode=='protected':
             sd=sec.GetFileSecurity(str(src),7)
             dacl=sd.GetSecurityDescriptorDacl()
-            sec.SetNamedSecurityInfo(str(src),1,0x80000004,None,None,dacl,None)
+            sec.SetNamedSecurityInfo(str(src),1,0x80000004-0x100000000,None,None,dacl,None)
         original=api.acl(src)
         m.copy_bytes_pinned(api,b'new-fixture',dst,src,m.digest_bytes(b'new-fixture'))
         require(api.acl(dst)==original and api.acl(src)==original,'native ACL fixture mismatch')
@@ -164,7 +164,10 @@ def parent(root,old,new):
         for mode in ['no_apply','profile_after_backup','profile_after_install','rollback','accepted']:
             report['cases'].append(scenario(api,root,old,new,mode))
         report['status']='NATIVE_OWNER_TRANSACTION_FIXTURES_PASS'
-    except BaseException as e:report['error']=repr(e)
+    except BaseException as e:
+        import traceback
+        report['error']=repr(e)
+        report['traceback']=traceback.format_exc()
     m.save_new(root/'native-transaction-report.json',report)
     return 0 if report['status']=='NATIVE_OWNER_TRANSACTION_FIXTURES_PASS' else 1
 
