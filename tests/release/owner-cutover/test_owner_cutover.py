@@ -20,6 +20,28 @@ class OwnerCutoverTests(unittest.TestCase):
         self.assertEqual(m.digest_bytes(m.read_archive(raw,plan)),plan['candidate_sha256'])
         with self.assertRaises(m.GateError): m.read_archive(raw+b'X',plan)
 
+    def test_profile_change_only(self):
+        profile=dict(principal_id='legacy',authentication='local_process_binding',allowed_devices=['Leno'],allowed_capabilities=['device.status'],allowed_directories=['fixture'])
+        plan=dict(old_principal='legacy',principal='verified-owner',device='Leno',expected_profile=profile,expected_capability_count=1,expected_root_count=1)
+        raw=json.dumps(profile,indent=2).replace('\n','\r\n').encode()
+        updated=m.profile_rebind(raw,plan)
+        self.assertEqual(updated,raw.replace(b'"legacy"',b'"verified-owner"'))
+        for changed in [dict(profile,allowed_capabilities=['device.status','process.run']),dict(profile,principal_id='different'),dict(profile,allowed_directories=['other'])]:
+            with self.assertRaises(m.GateError):m.profile_rebind(json.dumps(changed).encode(),plan)
+        with self.assertRaises(m.GateError):m.profile_rebind(raw.replace(b'"principal_id":',b'"principal_id":"legacy", "principal_id":',1),plan)
+
+    def test_dual_restoration_independent(self):
+        with tempfile.TemporaryDirectory() as d:
+            api=FilesAPI();rows=[]
+            for name in ['profile','binary']:
+                a,b,c,e=(Path(d)/(name+x) for x in ['.live','.stage','.backup','.failed'])
+                a.write_bytes(b'old');b.write_bytes(b'new');op=m.file_pin(api,a);np=m.file_pin(api,b)
+                m.switch(api,a,b,c,op,np);rows.append((a,c,e,op,np))
+            rows[0][1].write_bytes(b'bad')
+            with self.assertRaises(m.GateError):m.restore_pair(api,rows)
+            self.assertEqual(rows[1][0].read_bytes(),b'old')
+            self.assertEqual(rows[0][0].read_bytes(),b'new')
+
     def test_rollback_each_interruption(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'live.exe';p.write_bytes(b'live untouched')

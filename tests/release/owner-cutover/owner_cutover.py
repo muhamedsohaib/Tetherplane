@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -340,6 +341,39 @@ def marker(path,expected,timeout):
     raise GateError('deadline expired: '+path.name)
 
 
+def profile_rebind(raw, plan):
+    """Preserve every byte except the unique top-level principal value."""
+    old=plan['old_principal']; new=plan['principal']
+    require(old!=new and isinstance(old,str) and isinstance(new,str),'invalid binding plan')
+    before=json.loads(raw.decode('utf-8-sig'))
+    require(before==plan['expected_profile'],'profile semantics changed since read-only preflight')
+    require(before.get('principal_id')==old and before.get('authentication')=='local_process_binding' and before.get('allowed_devices')==[plan['device']], 'unexpected local binding')
+    require(len(before['allowed_capabilities'])==plan['expected_capability_count'] and len(before['allowed_directories'])==plan['expected_root_count'],'unexpected ceiling')
+    old_token=json.dumps(old,ensure_ascii=True).encode('ascii'); new_token=json.dumps(new,ensure_ascii=True).encode('ascii')
+    pattern=rb'("principal_id"\s*:\s*)'+re.escape(old_token)
+    candidate,n=re.subn(pattern,lambda m:m.group(1)+new_token,raw)
+    require(n==1,'expected exactly one principal value replacement')
+    expected=dict(before,principal_id=new)
+    require(json.loads(candidate.decode('utf-8-sig'))==expected,'non-principal profile change')
+    return candidate
+
+
+def policy_pin(path,plan):
+    p=load(path)
+    require(p.get('device_id')==plan['device'] and p.get('owner_principal_id')==plan['principal'] and p.get('revision')==plan['policy_revision'] and p.get('emergency_lockdown') is False,'synchronized owner policy changed')
+    owner=p.get('owner_policy') or {}
+    require(owner.get('principal_id')==plan['principal'] and owner.get('role')=='owner','owner policy binding differs')
+
+
+def restore_pair(api, targets):
+    # Try both restorations independently; never gate restoration on candidate validity.
+    errors=[]
+    for live,backup,quarantine,old_pin,new_pin in targets:
+        try: restore(api,live,backup,quarantine,old_pin,new_pin)
+        except BaseException as e: errors.append(str(e) if isinstance(e,GateError) else type(e).__name__)
+    require(not errors,'one or more original pins could not be restored: '+ '; '.join(errors))
+
+
 def cutover(plan,raw,api=None):
     """Requires owner-local GUI launch; no apply until independent marker."""
     root=Path(plan['receipt_root']);root.mkdir(parents=True,exist_ok=True)
@@ -350,9 +384,12 @@ def cutover(plan,raw,api=None):
     live=Path(plan['live']);name=plan['task'];backup=live.with_name(live.name+'.before-'+nonce)
     stage=live.with_name(live.name+'.stage-'+nonce);quarantine=live.with_name(live.name+'.failed-'+nonce)
     candidate=plan['candidate_sha256']
-    def assert_protected():
+    profile_path=profile_old_pin=profile_new_pin=profile_backup=profile_stage=profile_quarantine=policy_path=None
+    def assert_protected(profile_pin=None):
         require(api.task_hash(name)==task_hash,'task XML changed')
         require(all(file_pin(api,p)==pin for p,pin in protected.items()),'protected file changed')
+        policy_pin(policy_path,plan)
+        require(file_pin(api,profile_path)==(profile_old_pin if profile_pin is None else profile_pin),'profile pin changed')
     try:
         api=api or Windows()
         require(same_path(Path.home(),plan['home']),'wrong owner-local home')
@@ -377,22 +414,37 @@ def cutover(plan,raw,api=None):
             if key not in values:
                 require(key not in ('--device-credential-file','--principal-profile'),'required protected file absent')
                 continue
-            p=Path(values[key][0]);protected[str(p)]=file_pin(api,p)
-        profile=load(Path(values['--principal-profile'][0]))
-        require(profile.get('principal_id')==plan['principal'],'unexpected local principal')
+            p=Path(values[key][0])
+            if key=='--principal-profile':
+                profile_path=p
+                require(same_path(p,plan['expected_profile_path']),'unexpected local profile path')
+                profile_old_pin=file_pin(api,p)
+            else: protected[str(p)]=file_pin(api,p)
+        policy_path=Path(values['--state-dir'][0])/'policy'/'synchronized-policy.json'
+        policy_pin(policy_path,plan)
+        profile_raw=profile_path.read_bytes()
+        require(digest_bytes(profile_raw)==profile_old_pin[0],'profile changed during read')
+        profile_new=profile_rebind(profile_raw,plan)
+        profile_backup=profile_path.with_name(profile_path.name+'.before-'+nonce)
+        profile_stage=profile_path.with_name(profile_path.name+'.stage-'+nonce)
+        profile_quarantine=profile_path.with_name(profile_path.name+'.failed-'+nonce)
         task_hash=api.task_hash(name)
         old_pid=running_one(api,name,live);require(old_pid is not None and not api.children(old_pid),'agent has active children or unknown identity')
         fixture_results=rollback_fixtures(api,live,nonce)
+        profile_fixture_results=rollback_fixtures(api,profile_path,nonce+'-profile')
+        copy_bytes_pinned(api,profile_new,profile_stage,profile_path,digest_bytes(profile_new))
+        profile_new_pin=file_pin(api,profile_stage)
+        require(profile_new_pin[1]==profile_old_pin[1],'staged profile ACL differs')
         copy_bytes_pinned(api,exe,stage,live,candidate);new_pin=file_pin(api,stage)
         require(new_pin[1]==old_pin[1],'staged ACL differs')
         assert_protected();require(file_pin(api,live)==old_pin,'baseline changed during preflight')
         require(running_one(api,name,live)==old_pid and not api.children(old_pid),'agent changed during preflight')
         probe_path=run/'live-probe.pyw'
         with probe_path.open('x',encoding='utf-8',newline='\n') as f: f.write(PROBE_SOURCE)
-        preflight=dict(probe_sha256=digest(probe_path),status='READY_FOR_INDEPENDENT_APPLY',nonce=nonce,device=plan['device'],old_pid=old_pid,old_sha256=old_pin[0],candidate_sha256=candidate,task_hash=task_hash,protected_count=len(protected),protected_unchanged=True,rollback_fixtures=fixture_results,staged_acl_matches=True,console=api.console(),qualification_granted=False)
+        preflight=dict(probe_sha256=digest(probe_path),status='READY_FOR_INDEPENDENT_APPLY',nonce=nonce,device=plan['device'],old_pid=old_pid,old_sha256=old_pin[0],candidate_sha256=candidate,task_hash=task_hash,protected_count=len(protected),protected_unchanged=True,rollback_fixtures=fixture_results,profile_rollback_fixtures=profile_fixture_results,old_principal=plan['old_principal'],new_principal=plan['principal'],profile_old_sha256=profile_old_pin[0],profile_new_sha256=profile_new_pin[0],profile_acl_matches=True,profile_only_principal_changed=True,staged_acl_matches=True,console=api.console(),qualification_granted=False)
         save_new(run/'preflight.json',preflight)
-        marker(run/'apply.json',dict(nonce=nonce,preflight_sha256=digest(run/'preflight.json'),candidate_sha256=candidate,authorized=True),plan.get('apply_timeout',600))
-        assert_protected();require(file_pin(api,live)==old_pin and file_pin(api,stage)==new_pin,'binary pins changed')
+        marker(run/'apply.json',dict(nonce=nonce,preflight_sha256=digest(run/'preflight.json'),candidate_sha256=candidate,profile_new_sha256=profile_new_pin[0],authorized=True),plan.get('apply_timeout',600))
+        assert_protected();require(file_pin(api,live)==old_pin and file_pin(api,stage)==new_pin and file_pin(api,profile_stage)==profile_new_pin,'binary/profile pins changed')
         require(running_one(api,name,live)==old_pid and not api.children(old_pid),'active agent children or changed PID')
         observer=api.observer()
         observer.start()
@@ -402,18 +454,20 @@ def cutover(plan,raw,api=None):
         time.sleep(.5)
         require(api.stopped(name,live),'unexpected restart during stopped interval')
         assert_protected();switch(api,live,stage,backup,old_pin,new_pin)
+        switch(api,profile_path,profile_stage,profile_backup,profile_old_pin,profile_new_pin)
+        assert_protected(profile_new_pin)
         api.start(name)
         pid=wait_until(lambda:running_one(api,name,live,old_pid),25,'candidate did not start')
-        assert_protected();require(file_pin(api,live)==new_pin and file_pin(api,backup)==old_pin,'candidate/rollback pins differ')
-        save_new(run/'candidate-running.json',dict(nonce=nonce,candidate_pid=pid,candidate_sha256=candidate,task_hash=task_hash,protected_unchanged=True,backup_verified=True,observer_ready=True,acceptance_pending=True))
-        accepted=marker(run/'acceptance.json',dict(nonce=nonce,candidate_pid=pid,candidate_sha256=candidate,principal=plan['principal'],policy_revision=plan['policy_revision'],authenticated_calls_passed=True,capability_ceiling_verified=True,denial_verified=True,scoped_windowless_passed=True),plan.get('accept_timeout',180))
+        assert_protected(profile_new_pin);require(file_pin(api,live)==new_pin and file_pin(api,backup)==old_pin and file_pin(api,profile_backup)==profile_old_pin,'candidate/rollback pins differ')
+        save_new(run/'candidate-running.json',dict(nonce=nonce,candidate_pid=pid,candidate_sha256=candidate,task_hash=task_hash,protected_unchanged=True,profile_new_sha256=profile_new_pin[0],profile_backup_verified=True,backup_verified=True,observer_ready=True,acceptance_pending=True))
+        accepted=marker(run/'acceptance.json',dict(nonce=nonce,candidate_pid=pid,candidate_sha256=candidate,principal=plan['principal'],policy_revision=plan['policy_revision'],profile_new_sha256=profile_new_pin[0],authenticated_calls_passed=True,capability_ceiling_verified=True,denial_verified=True,scoped_windowless_passed=True),plan.get('accept_timeout',180))
         probe=load(run/'live-probe.json')
         require(digest(probe_path)==preflight['probe_sha256'] and probe.get('nonce')==nonce and probe.get('parent_pid')==pid and probe.get('pid')==accepted.get('probe_pid') and probe.get('interpreter_sha256')==digest(plan['pythonw']) and console_clean(probe.get('start',{})) and console_clean(probe.get('end',{})),'live probe receipt invalid')
         observation=observer.finish({os.getpid(),pid,probe['pid']}); observer=None
         save_new(run/'observer-report.json',observation)
         require(observation['clean'],'window/focus observation failed')
-        assert_protected();require(running_one(api,name,live)==pid and file_pin(api,live)==new_pin and file_pin(api,backup)==old_pin,'final pins changed')
-        status.update(status='ACCEPTED_LENO_SCOPED_PILOT',candidate_pid=pid,backup=str(backup),protected_unchanged=True,qualification_granted=True)
+        assert_protected(profile_new_pin);require(running_one(api,name,live)==pid and file_pin(api,live)==new_pin and file_pin(api,backup)==old_pin and file_pin(api,profile_backup)==profile_old_pin,'final pins changed')
+        status.update(status='ACCEPTED_LENO_SCOPED_PILOT',candidate_pid=pid,backup=str(backup),profile_backup=str(profile_backup),profile_new_sha256=profile_new_pin[0],profile_acl_preserved=True,protected_unchanged=True,qualification_granted=True)
     except BaseException as e:
         if observer is not None:
             try:
@@ -424,15 +478,13 @@ def cutover(plan,raw,api=None):
         if stop_attempted:
             try:
                 require(api.task_hash(name)==task_hash,'task changed concurrently; no unrelated stop/start')
-                if backup.exists():
-                    if api.processes(live):
-                        api.stop(name);wait_until(lambda:api.stopped(name,live),20,'candidate did not exit')
-                    restore(api,live,backup,quarantine,old_pin,new_pin)
-                else:
-                    require(file_pin(api,live)==old_pin,'original missing after attempted stop')
+                if api.processes(live):
+                    api.stop(name);wait_until(lambda:api.stopped(name,live),20,'candidate did not exit')
+                restore_pair(api,[(profile_path,profile_backup,profile_quarantine,profile_old_pin,profile_new_pin),(live,backup,quarantine,old_pin,new_pin)])
+                require(file_pin(api,profile_path)==profile_old_pin and file_pin(api,live)==old_pin,'dual original restoration incomplete')
                 if not api.processes(live): api.start(name)
                 pid=wait_until(lambda:running_one(api,name,live),25,'original restart failed')
-                status.update(status='ROLLED_BACK',original_pid=pid,original_hash_verified=file_pin(api,live)==old_pin)
+                status.update(status='ROLLED_BACK',original_pid=pid,original_hash_verified=file_pin(api,live)==old_pin,original_profile_verified=file_pin(api,profile_path)==profile_old_pin)
             except BaseException as rollback_error:
                 status.update(status='RECOVERY_REQUIRED',rollback_error=str(rollback_error) if isinstance(rollback_error,GateError) else 'local rollback operation failed')
     save_new(run/'result.json',status)

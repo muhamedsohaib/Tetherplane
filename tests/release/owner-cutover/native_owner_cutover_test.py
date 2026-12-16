@@ -33,9 +33,11 @@ def synthetic_archive(exe):
 def scenario(api,base,old,new,mode):
     root=base/mode;root.mkdir();(root/'DISPOSABLE_CI_FIXTURE').touch()
     live=root/'tp-fixture.exe';shutil.copyfile(old,live)
-    profile=root/'profile.json';profile.write_text(json.dumps({'principal_id':'test-owner'}),encoding='utf-8')
+    profile=root/'profile.json';original_profile=dict(principal_id='legacy-owner',authentication='local_process_binding',allowed_devices=['CI-FIXTURE'],allowed_capabilities=['device.status'],allowed_directories=[str(root)])
+    profile.write_text(json.dumps(original_profile,indent=2),encoding='utf-8')
     cred=root/'dummy-credential';cred.write_text('synthetic-fixture-only',encoding='utf-8')
-    state=root/'state';state.mkdir()
+    state=root/'state';state.mkdir();(state/'policy').mkdir()
+    (state/'policy'/'synchronized-policy.json').write_text(json.dumps(dict(device_id='CI-FIXTURE',owner_principal_id='test-owner',revision=1,emergency_lockdown=False,owner_policy=dict(principal_id='test-owner',role='owner'))),encoding='utf-8')
     cfg=root/'args.json';cfg.write_text(json.dumps(['--device-id','CI-FIXTURE','--relay-url','wss://invalid.example/test','--principal-profile',str(profile),'--device-credential-file',str(cred),'--state-dir',str(state),'--allow',str(root)]),encoding='utf-8')
     exe=Path(new).read_bytes();raw=synthetic_archive(exe)
     name='TP-CI-Cutover-'+uuid.uuid4().hex
@@ -49,7 +51,7 @@ def scenario(api,base,old,new,mode):
     try:
         api.start(name);old_pid=m.wait_until(lambda:m.running_one(api,name,live),25,'fixture start failed')
         pins={str(p):m.file_pin(api,p) for p in [live,profile,cred,cfg]};task_hash=api.task_hash(name)
-        plan=dict(home=str(Path.home()),pythonw=sys.executable,receipt_root=str(root/'receipts'),live=str(live),task=name,source_commit='synthetic',workflow_run='synthetic',archive_sha256=m.digest_bytes(raw),candidate_sha256=m.digest_bytes(exe),old_sha256=m.digest(live),allowed_config_paths=[str(cfg)],device='CI-FIXTURE',principal='test-owner',policy_revision=1,apply_timeout=3 if mode=='no_apply' else 30,accept_timeout=3 if mode=='rollback' else 30)
+        plan=dict(home=str(Path.home()),pythonw=sys.executable,receipt_root=str(root/'receipts'),live=str(live),task=name,source_commit='synthetic',workflow_run='synthetic',archive_sha256=m.digest_bytes(raw),candidate_sha256=m.digest_bytes(exe),old_sha256=m.digest(live),allowed_config_paths=[str(cfg)],device='CI-FIXTURE',old_principal='legacy-owner',principal='test-owner',expected_profile=original_profile,expected_profile_path=str(profile),expected_capability_count=1,expected_root_count=1,policy_revision=1,apply_timeout=3 if mode=='no_apply' else 30,accept_timeout=3 if mode=='rollback' else 30)
         errors=[];stop_controller=threading.Event()
         def controller():
             try:
@@ -59,22 +61,37 @@ def scenario(api,base,old,new,mode):
                     return rows[0] if rows else None
                 pre=m.wait_until(find,30,'preflight missing');run=pre.parent;p=m.load(pre)
                 require(p['staged_acl_matches'] and p['rollback_fixtures']==['after-backup','after-install','None'],'preflight did not qualify rollback')
-                m.save_new(run/'apply.json',dict(nonce=p['nonce'],preflight_sha256=m.digest(pre),candidate_sha256=plan['candidate_sha256'],authorized=True))
-                if mode=='rollback':return
+                require(p['profile_rollback_fixtures']==['after-backup','after-install','None'] and p['profile_only_principal_changed'] and p['profile_acl_matches'],'profile qualification missing')
+                m.save_new(run/'apply.json',dict(nonce=p['nonce'],preflight_sha256=m.digest(pre),candidate_sha256=plan['candidate_sha256'],profile_new_sha256=p['profile_new_sha256'],authorized=True))
+                if mode in ('rollback','profile_after_backup','profile_after_install'):return
                 proof=m.wait_until(lambda:m.load(run/'candidate-running.json') if (run/'candidate-running.json').exists() else None,45,'candidate-running missing')
                 trigger=root/'probe-request.tmp'
                 trigger.write_text('\n'.join([sys.executable,str(run/'live-probe.pyw'),p['nonce']]),encoding='utf-8');trigger.rename(root/'probe-request.txt')
                 probe=m.wait_until(lambda:m.load(run/'live-probe.json') if (run/'live-probe.json').exists() else None,12,'probe receipt missing')
                 require(probe['parent_pid']==proof['candidate_pid'] and m.console_clean(probe['start']) and m.console_clean(probe['end']),'live probe failed')
-                m.save_new(run/'acceptance.json',dict(nonce=p['nonce'],candidate_pid=proof['candidate_pid'],candidate_sha256=plan['candidate_sha256'],principal='test-owner',policy_revision=1,authenticated_calls_passed=True,capability_ceiling_verified=True,denial_verified=True,scoped_windowless_passed=True,probe_pid=probe['pid']))
+                m.save_new(run/'acceptance.json',dict(nonce=p['nonce'],candidate_pid=proof['candidate_pid'],candidate_sha256=plan['candidate_sha256'],principal='test-owner',policy_revision=1,profile_new_sha256=p['profile_new_sha256'],authenticated_calls_passed=True,capability_ceiling_verified=True,denial_verified=True,scoped_windowless_passed=True,probe_pid=probe['pid']))
             except BaseException as e:errors.append(repr(e))
         thread=threading.Thread(target=controller,daemon=True);thread.start()
-        result=m.cutover(plan,raw,api);thread.join(2)
+        old_switch=m.switch
+        def injected(api_arg,live_arg,stage,backup,op,np,fault=None):
+            if live_arg==profile and mode in ('profile_after_backup','profile_after_install'):
+                return old_switch(api_arg,live_arg,stage,backup,op,np,mode.removeprefix('profile_').replace('_','-'))
+            return old_switch(api_arg,live_arg,stage,backup,op,np,fault)
+        m.switch=injected
+        try: result=m.cutover(plan,raw,api)
+        finally: m.switch=old_switch
+        thread.join(2)
         report=dict(mode=mode,result=result,controller_errors=errors,controller_finished=not thread.is_alive())
-        expected={'accepted':'ACCEPTED_LENO_SCOPED_PILOT','rollback':'ROLLED_BACK','no_apply':'ABORTED_BEFORE_STOP'}[mode]
+        expected={'accepted':'ACCEPTED_LENO_SCOPED_PILOT','rollback':'ROLLED_BACK','no_apply':'ABORTED_BEFORE_STOP','profile_after_backup':'ROLLED_BACK','profile_after_install':'ROLLED_BACK'}[mode]
         require(result['status']==expected,repr(report))
         require(not errors and not thread.is_alive(),'controller failed: '+repr(report))
-        require(api.task_hash(name)==task_hash and all(m.file_pin(api,p)==v for p,v in pins.items() if p!=str(live)),'protected fixture changed')
+        require(api.task_hash(name)==task_hash and all(m.file_pin(api,p)==v for p,v in pins.items() if p not in (str(live),str(profile))),'protected fixture changed')
+        expected_profile=dict(original_profile,principal_id='test-owner') if mode=='accepted' else original_profile
+        require(m.load(profile)==expected_profile and api.acl(profile)==pins[str(profile)][1],'profile semantics or ACL changed')
+        if mode!='accepted':require(m.file_pin(api,profile)==pins[str(profile)],'original profile bytes not restored')
+        else:
+            require(m.file_pin(api,Path(result['profile_backup']))==pins[str(profile)],'profile rollback copy not exact')
+        report['profile_and_acl_verified']=True
         require(m.digest(live)==(plan['candidate_sha256'] if mode=='accepted' else plan['old_sha256']),'unexpected final binary')
         require(api.acl(live)==pins[str(live)][1],'final ACL changed')
         if mode=='no_apply':require(m.running_one(api,name,live)==old_pid,'no-apply changed live process')
@@ -94,7 +111,7 @@ def parent(root,old,new):
     report={'scope':'synthetic disposable Windows CI task; no live device, no real credentials','status':'INCONCLUSIVE','cases':[]}
     try:
         api=m.Windows();require(m.console_clean(api.console()),'GUI parent not console-free')
-        for mode in ['no_apply','rollback','accepted']:
+        for mode in ['no_apply','profile_after_backup','profile_after_install','rollback','accepted']:
             report['cases'].append(scenario(api,root,old,new,mode))
         report['status']='NATIVE_OWNER_TRANSACTION_FIXTURES_PASS'
     except BaseException as e:report['error']=repr(e)

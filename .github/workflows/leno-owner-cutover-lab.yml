@@ -1,8 +1,8 @@
-name: Isolated owner binary transaction qualification
+name: Isolated owner binary and profile transaction qualification
 on:
   push:
     branches:
-      - lab/leno-owner-cutover-20261216
+      - lab/leno-dual-cutover-20261216
 permissions:
   contents: read
 jobs:
