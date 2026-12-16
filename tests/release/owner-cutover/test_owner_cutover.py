@@ -1,0 +1,76 @@
+import tempfile
+import unittest
+import json
+from pathlib import Path
+from unittest.mock import patch
+import owner_cutover as m
+
+
+class FilesAPI:
+    def acl(self, path): return 'fixture-acl'
+    def clone_acl(self, src, dst): pass
+
+
+class OwnerCutoverTests(unittest.TestCase):
+    def test_archive_exact(self):
+        p=Path(__file__).parent.parent/'TP-Leno-launcher-candidate-d9ba8520.zip'
+        if not p.exists(): self.skipTest('real artifact not available in portable fixture')
+        raw=p.read_bytes()
+        plan=dict(archive_sha256='685c9d1b28ea2c53fbd3eff62f0aa872d1f5c6a552b579e54eb7f54f3b3668cf',source_commit='d9ba85205b0548bb32abf4f587c74b06bba43285',workflow_run='49770050857',candidate_sha256='6028ad2b79aa0af272e9aa0e2c818671bb6623b67b003e71562d48550a21563c')
+        self.assertEqual(m.digest_bytes(m.read_archive(raw,plan)),plan['candidate_sha256'])
+        with self.assertRaises(m.GateError): m.read_archive(raw+b'X',plan)
+
+    def test_rollback_each_interruption(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'live.exe';p.write_bytes(b'live untouched')
+            self.assertEqual(m.rollback_fixtures(FilesAPI(),p,'test'),['after-backup','after-install','None'])
+            self.assertEqual(p.read_bytes(),b'live untouched')
+
+    def test_concurrent_unknown_binary_is_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            a,b,c,e=(Path(d)/x for x in ['live','stage','backup','failed'])
+            a.write_bytes(b'old');b.write_bytes(b'new');api=FilesAPI();op=m.file_pin(api,a);np=m.file_pin(api,b)
+            m.switch(api,a,b,c,op,np);a.write_bytes(b'unrelated')
+            with self.assertRaises(m.GateError): m.restore(api,a,c,e,op,np)
+            self.assertEqual(a.read_bytes(),b'unrelated');self.assertEqual(c.read_bytes(),b'old')
+
+    def test_bad_backup_not_restored(self):
+        with tempfile.TemporaryDirectory() as d:
+            a,b,c,e=(Path(d)/x for x in ['live','stage','backup','failed'])
+            a.write_bytes(b'old');b.write_bytes(b'new');api=FilesAPI();op=m.file_pin(api,a);np=m.file_pin(api,b)
+            m.switch(api,a,b,c,op,np);c.write_bytes(b'bad')
+            with self.assertRaises(m.GateError): m.restore(api,a,c,e,op,np)
+            self.assertEqual(a.read_bytes(),b'new')
+
+    def test_stale_and_missing_markers(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'marker.json'
+            with self.assertRaises(m.GateError): m.marker(p,{'nonce':'current'},.01)
+            m.save_new(p,{'nonce':'previous'})
+            with self.assertRaises(m.GateError): m.marker(p,{'nonce':'current'},.1)
+            with self.assertRaises(m.GateError): m.save_new(p,{'nonce':'overwrite'})
+            self.assertEqual(m.load(p),{'nonce':'previous'})
+
+    def test_config_gates(self):
+        self.assertEqual(m.config_values(['--device-id','Leno','--allow','a','--allow','b'])['--allow'],['a','b'])
+        for args in [[],['--device-id'],['--device-id','--bad'],['--device-id','Leno','--device-id','X'],['device-id','Leno']]:
+            if not args: continue
+            with self.assertRaises(m.GateError): m.config_values(args)
+
+    def test_console_gate(self):
+        good=dict(count=0,error=6,hwnd=0,cp=0)
+        self.assertTrue(m.console_clean(good))
+        for k in ['count','hwnd','cp','error']:
+            b=dict(good);b[k]=5;self.assertFalse(m.console_clean(b))
+        self.assertFalse(m.console_clean({}))
+
+    def test_failed_windows_init_has_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);plan=dict(receipt_root=str(p/'receipts'),live=str(p/'live'),task='fixture',candidate_sha256='0'*64)
+            with patch.object(m,'Windows',side_effect=RuntimeError('redacted')):
+                r=m.cutover(plan,b'bad')
+            self.assertEqual(r['status'],'ABORTED_BEFORE_STOP')
+            self.assertEqual(len(list((p/'receipts').glob('run-*/result.json'))),1)
+
+
+if __name__=='__main__': unittest.main(verbosity=2)

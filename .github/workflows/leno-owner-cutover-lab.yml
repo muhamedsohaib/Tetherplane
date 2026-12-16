@@ -1,0 +1,29 @@
+name: Isolated owner binary transaction qualification
+on:
+  push:
+    branches:
+      - lab/leno-owner-cutover-20261216
+permissions:
+  contents: read
+jobs:
+  native-transaction:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Disposable runner COM dependency
+        run: python -m pip install --disable-pip-version-check pywin32==312
+      - name: Portable transaction guards
+        run: python -m unittest discover -s tests/release/owner-cutover -p test_owner_cutover.py -v
+      - name: Build disposable GUI fixture binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --edition 2021 tests/release/owner-cutover/native_updater_fixture.rs -o fixture-baseline.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition 2021 --cfg candidate tests/release/owner-cutover/native_updater_fixture.rs -o fixture-candidate.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native Task Scheduler and NTFS cutover and rollback fixtures
+        run: python tests/release/owner-cutover/native_owner_cutover_test.py drive owner-transaction-fixtures fixture-baseline.exe fixture-candidate.exe
