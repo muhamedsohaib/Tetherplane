@@ -1,8 +1,8 @@
-name: Isolated owner binary and profile transaction qualification
+name: Isolated exact owner-group-DACL transaction qualification
 on:
   push:
     branches:
-      - lab/leno-dual-cutover-20261216
+      - lab/leno-exact-acl-20261216
 permissions:
   contents: read
 jobs:

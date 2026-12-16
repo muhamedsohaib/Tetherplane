@@ -232,10 +232,20 @@ class Windows:
     def clone_acl(self,src,dst):
         sd=self.sec.GetFileSecurity(str(src),self.security_flags)
         control=sd.GetSecurityDescriptorControl()[0]
-        # Copy only DACL/protection; do not change owner, group, or privileges.
+        # The destination is a fresh, transaction-owned stage/fixture. Copy the
+        # original owner/group only when different, with existing token rights.
+        # Never alter the source security descriptor or enable token privileges.
+        before=self.sec.GetFileSecurity(str(dst),self.security_flags)
+        def component(descriptor,flag):
+            return self.sec.ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor,1,flag)
         flags=4|(0x80000000 if control&0x1000 else 0x20000000)
+        for flag in (1,2):
+            if component(sd,flag)!=component(before,flag):
+                flags|=flag
         self.sec.SetFileSecurity(str(dst),flags,sd)
-        require(self.acl(src)==self.acl(dst),'cannot exactly preserve owner/group/DACL')
+        actual=self.sec.GetFileSecurity(str(dst),self.security_flags)
+        diff=[label for flag,label in ((1,'owner'),(2,'group'),(4,'dacl')) if component(sd,flag)!=component(actual,flag)]
+        require(not diff and self.acl(src)==self.acl(dst),'exact staged security mismatch: '+','.join(diff or ['descriptor']))
 
     def processes(self,live):
         live=Path(live)

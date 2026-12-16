@@ -30,11 +30,38 @@ def synthetic_archive(exe):
     return stream.getvalue()
 
 
+def distinct_fixture_owner(api, path, scratch):
+    # Exercise the production failure: new elevated-created file vs original
+    # owned by a different SID that the same authenticated token may assign.
+    import win32api,win32security as sec
+    scratch.write_bytes(b'disposable')
+    token=sec.OpenProcessToken(win32api.GetCurrentProcess(),8)
+    try:user=sec.GetTokenInformation(token,sec.TokenUser)[0]
+    finally:token.Close()
+    admin=sec.CreateWellKnownSid(sec.WinBuiltinAdministratorsSid,None)
+    original=sec.GetFileSecurity(str(path),1)
+    default=sec.GetFileSecurity(str(scratch),1).GetSecurityDescriptorOwner()
+    def sid_string(s):return sec.ConvertSidToStringSid(s)
+    chosen=admin if sid_string(default)==sid_string(user) else user
+    require(sid_string(chosen)!=sid_string(default),'alternate owner unavailable')
+    original.SetSecurityDescriptorOwner(chosen,False)
+    sec.SetFileSecurity(str(path),1,original)
+    require(sid_string(sec.GetFileSecurity(str(path),1).GetSecurityDescriptorOwner())==sid_string(chosen),'fixture owner not set')
+    # Leave source and scratch distinct, then prove clone can reconcile.
+    require(api.acl(path)!=api.acl(scratch),'fixture mismatch not reproduced')
+    api.clone_acl(path,scratch)
+    require(api.acl(path)==api.acl(scratch),'native exact clone failed')
+    return True
+
+
 def scenario(api,base,old,new,mode):
     root=base/mode;root.mkdir();(root/'DISPOSABLE_CI_FIXTURE').touch()
     live=root/'tp-fixture.exe';shutil.copyfile(old,live)
     profile=root/'profile.json';original_profile=dict(principal_id='legacy-owner',authentication='local_process_binding',allowed_devices=['CI-FIXTURE'],allowed_capabilities=['device.status'],allowed_directories=[str(root)])
     profile.write_text(json.dumps(original_profile,indent=2),encoding='utf-8')
+    # Both real transaction targets have a deliberately non-default owner.
+    binary_owner_case=distinct_fixture_owner(api,live,root/'binary-owner-fixture')
+    profile_owner_case=distinct_fixture_owner(api,profile,root/'profile-owner-fixture')
     cred=root/'dummy-credential';cred.write_text('synthetic-fixture-only',encoding='utf-8')
     state=root/'state';state.mkdir();(state/'policy').mkdir()
     (state/'policy'/'synchronized-policy.json').write_text(json.dumps(dict(device_id='CI-FIXTURE',owner_principal_id='test-owner',revision=1,emergency_lockdown=False,owner_policy=dict(principal_id='test-owner',role='owner'))),encoding='utf-8')
@@ -91,6 +118,8 @@ def scenario(api,base,old,new,mode):
         if mode!='accepted':require(m.file_pin(api,profile)==pins[str(profile)],'original profile bytes not restored')
         else:
             require(m.file_pin(api,Path(result['profile_backup']))==pins[str(profile)],'profile rollback copy not exact')
+        report['distinct_binary_owner_case']=binary_owner_case
+        report['distinct_profile_owner_case']=profile_owner_case
         report['profile_and_acl_verified']=True
         require(m.digest(live)==(plan['candidate_sha256'] if mode=='accepted' else plan['old_sha256']),'unexpected final binary')
         require(api.acl(live)==pins[str(live)][1],'final ACL changed')

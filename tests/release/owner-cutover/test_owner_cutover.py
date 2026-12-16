@@ -12,6 +12,31 @@ class FilesAPI:
 
 
 class OwnerCutoverTests(unittest.TestCase):
+    def test_acl_clone_copies_only_differing_owner_and_group(self):
+        from types import SimpleNamespace
+        class SD:
+            def __init__(self, owner, group, dacl):
+                self.parts={1:owner,2:group,4:dacl}
+            def GetSecurityDescriptorControl(self):return (0x1000,1)
+        class Security:
+            def __init__(self,owner_diff,group_diff):
+                self.src=SD('source-owner','source-group','source-dacl')
+                self.dst=SD('other-owner' if owner_diff else 'source-owner','other-group' if group_diff else 'source-group','other-dacl')
+                self.calls=[]
+            def GetFileSecurity(self,path,flags):return self.src if path=='src' else self.dst
+            def ConvertSecurityDescriptorToStringSecurityDescriptor(self,sd,version,flags):
+                return '|'.join(sd.parts[k] for k in (1,2,4) if flags&k)
+            def SetFileSecurity(self,path,flags,sd):
+                self.calls.append((path,flags))
+                for k in (1,2,4):
+                    if flags&k:self.dst.parts[k]=sd.parts[k]
+        for od,gd in ((False,False),(True,False),(False,True),(True,True)):
+            api=object.__new__(m.Windows)
+            api.sec=Security(od,gd);api.security_flags=7
+            api.clone_acl('src','dst')
+            self.assertEqual(api.acl('src'),api.acl('dst'))
+            self.assertEqual(api.sec.calls,[('dst',0x80000004|(1 if od else 0)|(2 if gd else 0))])
+
     def test_archive_exact(self):
         p=Path(__file__).parent.parent/'TP-Leno-launcher-candidate-d9ba8520.zip'
         if not p.exists(): self.skipTest('real artifact not available in portable fixture')
