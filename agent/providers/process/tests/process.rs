@@ -117,6 +117,31 @@ async fn default_reads_return_only_output_not_previously_delivered() {
         ))
         .await
         .unwrap();
+    if !first.data["stdout"].as_str().unwrap().contains("one") {
+        let follow = provider
+            .execute(&invocation_for(
+                "process.read",
+                json!({ "handle": handle, "timeout_ms": 5_000 }),
+            ))
+            .await
+            .unwrap();
+        let absolute = provider
+            .execute(&invocation_for(
+                "process.read",
+                json!({ "handle": handle, "mode": "absolute", "offset": 0 }),
+            ))
+            .await
+            .unwrap();
+        eprintln!(
+            "TP_INCREMENTAL_DIAGNOSTIC {}",
+            json!({
+                "started": started.data,
+                "first": first.data,
+                "follow": follow.data,
+                "absolute": absolute.data,
+            })
+        );
+    }
     assert!(first.data["stdout"].as_str().unwrap().contains("one"));
     assert!(!first.data["stdout"].as_str().unwrap().contains("two"));
 

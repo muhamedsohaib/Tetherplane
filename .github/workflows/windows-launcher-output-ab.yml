@@ -1,0 +1,31 @@
+name: Windows incremental output A-B
+on:
+  push:
+    branches:
+      - lab/windows-launcher-output-ab-20261216
+permissions:
+  contents: read
+jobs:
+  compare-exact-launcher-variants:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compare candidate and original launch on same runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          Write-Output 'TP_AB_CANDIDATE_BEGIN'
+          cargo test --locked --workspace
+          $candidate = $LASTEXITCODE
+          Write-Output "TP_AB_CANDIDATE_EXIT=$candidate"
+          python tests/release/windows-launcher-ab-baseline.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'TP_AB_BASELINE_BEGIN'
+          cargo test --locked --workspace
+          $baseline = $LASTEXITCODE
+          Write-Output "TP_AB_BASELINE_EXIT=$baseline"
+          if ($candidate -ne 0 -or $baseline -ne 0) { exit 1 }
