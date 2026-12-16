@@ -76,7 +76,8 @@ def distinct_fixture_owner(api, path, scratch):
 
 def scenario(api,base,old,new,mode):
     root=base/mode;root.mkdir();(root/'DISPOSABLE_CI_FIXTURE').touch()
-    live=root/'tp-fixture.exe';shutil.copyfile(old,live)
+    # Unique basename prevents cross-scenario WMI name ambiguity.
+    live=root/('tp-fixture-'+uuid.uuid4().hex+'.exe');shutil.copyfile(old,live)
     profile=root/'profile.json';original_profile=dict(principal_id='legacy-owner',authentication='local_process_binding',allowed_devices=['CI-FIXTURE'],allowed_capabilities=['device.status'],allowed_directories=[str(root)])
     profile.write_text(json.dumps(original_profile,indent=2),encoding='utf-8')
     # Both real transaction targets have a deliberately non-default owner.
@@ -96,7 +97,21 @@ def scenario(api,base,old,new,mode):
     a=d.Actions.Create(0);a.Path=str(live);a.Arguments='--arguments-file "'+str(cfg)+'"';a.WorkingDirectory=str(root)
     api.folder.RegisterTaskDefinition(name,d,2,user,None,3,None)
     try:
-        api.start(name);old_pid=m.wait_until(lambda:m.running_one(api,name,live),25,'fixture start failed')
+        api.start(name)
+        # Stabilize actual task/process identity before the transaction. Do not
+        # weaken the production guard, ignore children, or retry a failed cutover.
+        observed=[]
+        def stable_idle():
+            task=api.task(name)
+            pids=api.processes(live)
+            child_ids=api.children(pids[0]) if len(pids)==1 else None
+            current=dict(state=int(task.State),instances=int(task.GetInstances(0).Count),pids=pids,children=child_ids)
+            observed.append(current)
+            if len(observed)>=4 and all(x==current for x in observed[-4:]) and current['state']==4 and current['instances']==1 and len(pids)==1 and child_ids==[]:
+                return pids[0]
+            return None
+        try:old_pid=m.wait_until(stable_idle,25,'fixture stable idle identity unavailable')
+        finally:m.save_new(root/'initial-task-observations.json',observed)
         pins={str(p):m.file_pin(api,p) for p in [live,profile,cred,cfg]};task_hash=api.task_hash(name)
         plan=dict(home=str(Path.home()),pythonw=sys.executable,receipt_root=str(root/'receipts'),live=str(live),task=name,source_commit='synthetic',workflow_run='synthetic',archive_sha256=m.digest_bytes(raw),candidate_sha256=m.digest_bytes(exe),old_sha256=m.digest(live),allowed_config_paths=[str(cfg)],device='CI-FIXTURE',old_principal='legacy-owner',principal='test-owner',expected_profile=original_profile,expected_profile_path=str(profile),expected_capability_count=1,expected_root_count=1,policy_revision=1,apply_timeout=3 if mode=='no_apply' else 30,accept_timeout=3 if mode=='rollback' else 30)
         errors=[];stop_controller=threading.Event()
@@ -128,8 +143,10 @@ def scenario(api,base,old,new,mode):
         try: result=m.cutover(plan,raw,api)
         finally: m.switch=old_switch
         thread.join(2)
-        report=dict(mode=mode,result=result,controller_errors=errors,controller_finished=not thread.is_alive())
+        report=dict(mode=mode,result=result,controller_errors=errors,controller_finished=not thread.is_alive(),initial_task_observations=observed[-4:])
         expected={'accepted':'ACCEPTED_LENO_SCOPED_PILOT','rollback':'ROLLED_BACK','no_apply':'ABORTED_BEFORE_STOP','profile_after_backup':'ROLLED_BACK','profile_after_install':'ROLLED_BACK'}[mode]
+        guard=next(Path(plan['receipt_root']).glob('run-*/process-guard.json'),None)
+        if guard:report['process_guard']=m.load(guard)
         require(result['status']==expected,repr(report))
         require(not errors and not thread.is_alive(),'controller failed: '+repr(report))
         require(api.task_hash(name)==task_hash and all(m.file_pin(api,p)==v for p,v in pins.items() if p not in (str(live),str(profile))),'protected fixture changed')

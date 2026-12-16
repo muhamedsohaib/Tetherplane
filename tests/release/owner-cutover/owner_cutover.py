@@ -466,7 +466,16 @@ def cutover(plan,raw,api=None):
         profile_stage=profile_path.with_name(profile_path.name+'.stage-'+nonce)
         profile_quarantine=profile_path.with_name(profile_path.name+'.failed-'+nonce)
         task_hash=api.task_hash(name)
-        old_pid=running_one(api,name,live);require(old_pid is not None and not api.children(old_pid),'agent has active children or unknown identity')
+        old_pid=running_one(api,name,live)
+        # Persist the actual failed boundary; identity and child checks are
+        # separate, with the same fail-closed behavior as before.
+        if old_pid is None:
+            save_new(run/'process-guard.json',dict(stage='initial',state=int(api.task(name).State),instances=int(api.task(name).GetInstances(0).Count),matching_pids=api.processes(live),expected_pid=None))
+            raise GateError('agent running identity unresolved')
+        children=api.children(old_pid)
+        if children:
+            save_new(run/'process-guard.json',dict(stage='initial',expected_pid=old_pid,children=children))
+            raise GateError('agent has active children')
         fixture_results=rollback_fixtures(api,live,nonce)
         profile_fixture_results=rollback_fixtures(api,profile_path,nonce+'-profile')
         copy_bytes_pinned(api,profile_new,profile_stage,profile_path,digest_bytes(profile_new))
