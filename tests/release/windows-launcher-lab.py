@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 import uuid
 
 DETACHED = 0x00000008
@@ -91,20 +93,35 @@ def patch_source(source):
     return source.replace(ANCHOR, PATCH, 1)
 
 
-def child(path, nonce):
-    save(path, dict(nonce=nonce, pid=os.getpid(), image=sha(Path(sys.executable)), console=console()))
+def child(path, nonce, nested_flag=None):
+    before = console()
+    nested = None
+    if nested_flag is not None:
+        nested_path = path.with_name('nested.json')
+        cui = Path(sys.executable).with_name('python.exe').resolve(strict=True)
+        result = subprocess.run(
+            [str(cui), '-I', '-B', str(Path(__file__).resolve()), 'child', str(nested_path), nonce],
+            stdin=subprocess.DEVNULL, capture_output=True, creationflags=int(nested_flag), timeout=12)
+        require(result.returncode == 0, 'nested process failed')
+        require(b'PIPE_STDOUT_OK' in result.stdout and b'PIPE_STDERR_OK' in result.stderr, 'nested piped I/O failed')
+        nested = load(nested_path)
+        require(nested['nonce'] == nonce and nested['image'] == sha(cui) and nested['pid'] != os.getpid(), 'nested identity mismatch')
+    time.sleep(0.35)
+    save(path, dict(nonce=nonce, pid=os.getpid(), image=sha(Path(sys.executable)), console=before, end_console=console(), nested=nested))
     if sys.stdout is not None:
         print('PIPE_STDOUT_OK', flush=True)
     if sys.stderr is not None:
         print('PIPE_STDERR_OK', file=sys.stderr, flush=True)
 
 
-def run_case(root, name, program, flag, agent=None):
+def run_case(root, name, program, flag, agent=None, nested_flag=None):
     d = root / name
     d.mkdir()
     nonce = str(uuid.uuid4())
     receipt = d / 'child.json'
     args = [str(program), '-I', '-B', str(Path(__file__).resolve()), 'child', str(receipt), nonce]
+    if nested_flag is not None:
+        args.append(str(nested_flag))
     if agent is None:
         p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flag, cwd=d)
         with p:
@@ -132,6 +149,11 @@ def run_case(root, name, program, flag, agent=None):
     require(r['nonce'] == nonce and r['pid'] == pid and r['image'] == sha(program), 'receipt identity mismatch')
     require(b'PIPE_STDOUT_OK' in out and b'PIPE_STDERR_OK' in err, name + ' piped I/O failed')
     r['classification'] = classify(r['console'])
+    r['end_classification'] = classify(r['end_console'])
+    if nested_flag is not None:
+        require(isinstance(r['nested'], dict), 'nested receipt missing')
+        r['nested_classification'] = classify(r['nested']['console'])
+        r['nested_end_classification'] = classify(r['nested']['end_console'])
     save(d/'result.json', r)
     return r
 
@@ -150,7 +172,16 @@ def parent(phase, root, cui, agent):
         report['agent'] = run_case(root,'agent',cui,0,agent)
         expected = 'ATTACHED' if phase == 'baseline' else 'DETACHED'
         require(report['agent']['classification'] == expected, 'exact agent expected '+expected)
-        report['status'] = 'EXPECTED_BASELINE_FAILURE' if phase == 'baseline' else 'DIRECT_CHILD_DETACHMENT_PASS'
+        if phase == 'candidate':
+            require(report['agent']['end_classification'] == 'DETACHED', 'direct end gate failed')
+            gui = cui.with_name('pythonw.exe').resolve(strict=True)
+            # Explicit detached descendants only. Arbitrary descendants are not qualified.
+            report['nested_cui'] = run_case(root, 'agent-nested-cui', cui, 0, agent, DETACHED)
+            report['nested_gui'] = run_case(root, 'agent-nested-gui', gui, 0, agent, DETACHED)
+            for case in (report['nested_cui'], report['nested_gui']):
+                for key in ('classification', 'end_classification', 'nested_classification', 'nested_end_classification'):
+                    require(case[key] == 'DETACHED', 'nested gate failed: ' + key)
+        report['status'] = 'EXPECTED_BASELINE_FAILURE' if phase == 'baseline' else 'SCOPED_DIRECT_AND_NESTED_DETACHMENT_PASS'
     except BaseException as exc:
         report['status'] = 'INCONCLUSIVE'; report['error'] = repr(exc)
     save(root/'report.json',report)
@@ -194,7 +225,7 @@ if __name__ == '__main__':
         source.write_text(patch_source(source.read_text(encoding='utf-8')),encoding='utf-8',newline='\n')
     else:
         require(os.name=='nt' and os.environ.get('GITHUB_ACTIONS')=='true' if mode=='drive' else os.name=='nt','Windows CI only')
-        if mode=='child': child(Path(args[0]),args[1])
+        if mode=='child': child(Path(args[0]), args[1], args[2] if len(args) == 3 else None)
         elif mode=='parent': raise SystemExit(parent(args[0],Path(args[1]),Path(args[2]),Path(args[3])))
         elif mode=='drive': drive(args[0],Path(args[1]).resolve(),Path(args[2]).resolve(strict=True))
         else: raise RuntimeError('unknown mode')

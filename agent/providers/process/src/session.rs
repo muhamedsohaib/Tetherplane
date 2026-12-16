@@ -80,6 +80,11 @@ impl ProcessSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        // Keep the piped Windows child detached from the caller's console.
+        // This does not prevent an application from creating its own UI/console.
+        #[cfg(windows)]
+        command.creation_flags(0x0000_0008); // DETACHED_PROCESS
+
         let mut child = command
             .spawn()
             .map_err(|error| provider_error("failed to spawn process", program, &error))?;

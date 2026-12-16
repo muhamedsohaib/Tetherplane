@@ -1,4 +1,4 @@
-name: Windows launcher isolated lab
+name: Windows launcher candidate qualification
 on:
   push:
     branches:
@@ -6,28 +6,59 @@ on:
 permissions:
   contents: read
 jobs:
-  direct-console-detachment:
+  scoped-candidate:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify portable gate
-        run: python tests/release/windows-launcher-lab.py self-test
-      - name: Build exact GUI baseline
-        run: cargo build --locked -p tetherd --features windows-agentw
-      - name: Native RED and flag comparison
-        run: python tests/release/windows-launcher-lab.py drive baseline launcher-baseline target/debug/tetherd.exe
-      - name: Apply candidate in disposable runner only
-        run: python tests/release/windows-launcher-lab.py patch launcher-baseline/report.json
-      - name: Build candidate
-        run: cargo build --locked -p tetherd --features windows-agentw
-      - name: Native GREEN direct-child gate
-        run: python tests/release/windows-launcher-lab.py drive candidate launcher-candidate target/debug/tetherd.exe
-      - name: Formatting and existing provider regressions
+      - name: Portable fixture gate
         run: |
+          python -m py_compile tests/release/windows-launcher-lab.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/release/windows-launcher-lab.py self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exact source and format gate
+        run: |
+          git rev-parse HEAD
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p tether-process-provider
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build exact release-profile GUI agent
+        run: cargo build --locked --release -p tetherd --features windows-agentw
+      - name: Native direct and controlled nested detachment
+        run: python tests/release/windows-launcher-lab.py drive candidate launcher-candidate target/release/tetherd.exe
+      - name: Process lifecycle regression
+        run: cargo test --locked -p tether-process-provider
+      - name: Agent auth and relay regression
+        run: cargo test --locked -p tetherd
+      - name: Seal internal candidate and receipts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path candidate-evidence | Out-Null
+          Copy-Item target/release/tetherd.exe candidate-evidence/tetherd-agentw.exe
+          Copy-Item launcher-candidate/report.json candidate-evidence/native-report.json
+          $report = Get-Content candidate-evidence/native-report.json -Raw | ConvertFrom-Json
+          $digest = (Get-FileHash candidate-evidence/tetherd-agentw.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($report.agent_sha256 -ne $digest -or $report.status -ne 'SCOPED_DIRECT_AND_NESTED_DETACHMENT_PASS') { throw 'Candidate receipt mismatch' }
+          $manifest = [ordered]@{
+            source_commit = $env:GITHUB_SHA
+            workflow_run = $env:GITHUB_RUN_ID
+            agent_sha256 = $digest
+            bytes = (Get-Item candidate-evidence/tetherd-agentw.exe).Length
+            scope = 'Unsigned internal engineering candidate only; not a public release or approved installation'
+            live_device_qualified = $false
+            visible_window_focus_gate = 'NOT_RUN'
+          }
+          $manifest | ConvertTo-Json | Set-Content -Encoding utf8 candidate-evidence/manifest.json
+          Get-Content candidate-evidence/manifest.json
+      - name: Upload temporary engineering evidence (not release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-launcher-engineering-candidate
+          path: candidate-evidence/
+          if-no-files-found: error
+          retention-days: 1
