@@ -1,0 +1,33 @@
+name: Windows launcher isolated lab
+on:
+  push:
+    branches:
+      - lab/windows-launcher-20261216
+permissions:
+  contents: read
+jobs:
+  direct-console-detachment:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify portable gate
+        run: python tests/release/windows-launcher-lab.py self-test
+      - name: Build exact GUI baseline
+        run: cargo build --locked -p tetherd --features windows-agentw
+      - name: Native RED and flag comparison
+        run: python tests/release/windows-launcher-lab.py drive baseline launcher-baseline target/debug/tetherd.exe
+      - name: Apply candidate in disposable runner only
+        run: python tests/release/windows-launcher-lab.py patch launcher-baseline/report.json
+      - name: Build candidate
+        run: cargo build --locked -p tetherd --features windows-agentw
+      - name: Native GREEN direct-child gate
+        run: python tests/release/windows-launcher-lab.py drive candidate launcher-candidate target/debug/tetherd.exe
+      - name: Formatting and existing provider regressions
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p tether-process-provider
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
