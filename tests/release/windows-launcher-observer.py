@@ -28,6 +28,81 @@ def user32():
     return u
 
 
+# Record process identity at delivery of a window event, not just the PID.
+# Snapshot/handle disagreements or inaccessible/exited processes are explicit
+# evidence gaps. They must never be relabelled as unrelated or harmless.
+class PROCESSENTRY32W(C.Structure):
+    _fields_=[('dwSize',W.DWORD),('cntUsage',W.DWORD),('th32ProcessID',W.DWORD),
+              ('th32DefaultHeapID',C.c_size_t),('th32ModuleID',W.DWORD),
+              ('cntThreads',W.DWORD),('th32ParentProcessID',W.DWORD),
+              ('pcPriClassBase',W.LONG),('dwFlags',W.DWORD),
+              ('szExeFile',W.WCHAR*260)]
+
+
+def process_metadata(pid):
+    k=C.WinDLL('kernel32',use_last_error=True)
+    k.OpenProcess.argtypes=[W.DWORD,W.BOOL,W.DWORD];k.OpenProcess.restype=W.HANDLE
+    k.CloseHandle.argtypes=[W.HANDLE];k.CloseHandle.restype=W.BOOL
+    k.GetProcessTimes.argtypes=[W.HANDLE]+[C.POINTER(W.FILETIME)]*4;k.GetProcessTimes.restype=W.BOOL
+    k.QueryFullProcessImageNameW.argtypes=[W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD)]
+    k.QueryFullProcessImageNameW.restype=W.BOOL
+    k.ProcessIdToSessionId.argtypes=[W.DWORD,C.POINTER(W.DWORD)];k.ProcessIdToSessionId.restype=W.BOOL
+    k.WaitForSingleObject.argtypes=[W.HANDLE,W.DWORD];k.WaitForSingleObject.restype=W.DWORD
+    k.CreateToolhelp32Snapshot.argtypes=[W.DWORD,W.DWORD];k.CreateToolhelp32Snapshot.restype=W.HANDLE
+    k.Process32FirstW.argtypes=[W.HANDLE,C.POINTER(PROCESSENTRY32W)];k.Process32FirstW.restype=W.BOOL
+    k.Process32NextW.argtypes=[W.HANDLE,C.POINTER(PROCESSENTRY32W)];k.Process32NextW.restype=W.BOOL
+    def identify(handle):
+        times=[W.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(handle,*[C.byref(t) for t in times]): raise C.WinError(C.get_last_error())
+        return (int(times[0].dwHighDateTime)<<32)|int(times[0].dwLowDateTime)
+    def snapshot():
+        snap=k.CreateToolhelp32Snapshot(2,0)
+        if snap==C.c_void_p(-1).value or not snap: raise C.WinError(C.get_last_error())
+        try:
+            entry=PROCESSENTRY32W();entry.dwSize=C.sizeof(entry)
+            if not k.Process32FirstW(snap,C.byref(entry)):raise C.WinError(C.get_last_error())
+            table={}
+            while True:
+                table[int(entry.th32ProcessID)]=int(entry.th32ParentProcessID)
+                if not k.Process32NextW(snap,C.byref(entry)):
+                    if C.get_last_error()!=18:raise C.WinError(C.get_last_error())
+                    break
+            return table
+        finally:k.CloseHandle(snap)
+    row={'pid':int(pid),'status':'unresolved'}
+    handle=k.OpenProcess(0x101000,False,pid)
+    if not handle:
+        row['error']='event_process_open_failed';row['win32_error']=C.get_last_error();return row
+    try:
+        row['creation_filetime']=identify(handle)
+        if k.WaitForSingleObject(handle,0)!=258:raise RuntimeError('event_process_not_live')
+        b=C.create_unicode_buffer(32768);n=W.DWORD(len(b))
+        if not k.QueryFullProcessImageNameW(handle,0,b,C.byref(n)):raise C.WinError(C.get_last_error())
+        # Classify the image without retaining user paths or unrelated application names.
+        name=Path(b.value).name.lower()
+        row['category']='console' if name in ('conhost.exe','openconsole.exe','windowsterminal.exe','cmd.exe','powershell.exe','pwsh.exe','python.exe','py.exe') else 'other'
+        row['image']=name if row['category']=='console' else None
+        session=W.DWORD()
+        if not k.ProcessIdToSessionId(pid,C.byref(session)):raise C.WinError(C.get_last_error())
+        row['session_id']=int(session.value)
+        table=snapshot()
+        if pid not in table:raise RuntimeError('event_process_not_in_snapshot')
+        parent=table[pid];row['parent_pid']=parent
+        ph=k.OpenProcess(0x101000,False,parent) if parent else None
+        if ph:
+            try:
+                row['parent_creation_filetime']=identify(ph)
+                if row['parent_creation_filetime']>row['creation_filetime']:raise RuntimeError('parent_pid_reused')
+            finally:k.CloseHandle(ph)
+        else:row['parent_identity_gap']='parent_unavailable'
+        if k.WaitForSingleObject(handle,0)!=258:raise RuntimeError('event_process_exited_during_observation')
+        row['status']='identified'
+    except Exception as exc:
+        row['error']=type(exc).__name__+': '+str(exc)
+    finally:k.CloseHandle(handle)
+    return row
+
+
 class Observer:
     def __init__(self):
         self.events=[]; self.errors=[]; self.focus=set()
@@ -53,7 +128,7 @@ class Observer:
                         if not hwnd or (e==SHOW and (obj!=0 or child!=0)): return
                         if e==SHOW and u.GetAncestor(hwnd,2)!=hwnd: return
                         pid=W.DWORD();u.GetWindowThreadProcessId(hwnd,C.byref(pid))
-                        self.events.append(dict(event=int(e),hwnd=int(hwnd),pid=int(pid.value),tick=int(tick)))
+                        self.events.append(dict(event=int(e),hwnd=int(hwnd),pid=int(pid.value),tick=int(tick),utc_ns=time.time_ns(),identity=process_metadata(int(pid.value))))
                     except BaseException as exc: self.errors.append(repr(exc))
                 for e in (SHOW,FOREGROUND):
                     h=u.SetWinEventHook(e,e,None,event,0,0,0)
@@ -110,7 +185,11 @@ def run(root,agent,cui):
         for hwnd in windows:
             lab.require(any(x['event']==SHOW and x['hwnd']==int(hwnd) for x in proof['events']),'show positive control missing')
             lab.require(any(x['event']==FOREGROUND and x['hwnd']==int(hwnd) for x in proof['events']),'foreground positive control missing')
+        for hwnd in windows:
+            matched=[x for x in proof['events'] if x['event']==SHOW and x['hwnd']==int(hwnd)]
+            lab.require(any(x['identity'].get('status')=='identified' and x['identity'].get('pid')==os.getpid() and x['identity'].get('parent_pid')==os.getppid() and x['identity'].get('creation_filetime',0)>0 and x['identity'].get('parent_creation_filetime',0)>0 for x in matched),'positive control process/parent identity missing')
         anchor=int(windows[-1]);report['positive_control_passed']=True
+        report['event_identity_positive_control_passed']=True
         report['cases']=[]
         for name,program,flag in [('direct-cui',cui,None),('nested-cui',cui,lab.DETACHED),('nested-gui',cui.with_name('pythonw.exe'),lab.DETACHED)]:
             lab.require(int(u.GetForegroundWindow() or 0)==anchor,'stable fixture foreground lost')
