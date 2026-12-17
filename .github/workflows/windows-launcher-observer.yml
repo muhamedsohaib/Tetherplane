@@ -33,3 +33,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/release/windows-launcher-observer.py drive observer-evidence exact-candidate/tetherd-agentw.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Console causality isolation (hosted lab only)
+        shell: pwsh
+        run: |
+          python -m py_compile tests/release/console_causality.py tests/release/windows-console-isolation.py tests/release/test_windows_console_causality.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location tests/release
+          python -m unittest -v test_windows_console_causality.py
+          $testExit = $LASTEXITCODE
+          Pop-Location
+          if ($testExit -ne 0) { exit $testExit }
+          python tests/release/windows-console-isolation.py drive causality-evidence exact-candidate/tetherd-agentw.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
