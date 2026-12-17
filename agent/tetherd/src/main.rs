@@ -354,12 +354,8 @@ async fn init_browser_provider(
     // is ready (including after a battery-power transition). Keep relay core
     // connectivity independent of that availability failure. Authentication,
     // invalid endpoints and malformed protocol remain fatal; stdio is strict.
-    match BrowserProvider::connect_with_retry(
-        bridge_config.clone(),
-        5,
-        Duration::from_millis(100),
-    )
-    .await
+    match BrowserProvider::connect_with_retry(bridge_config.clone(), 5, Duration::from_millis(100))
+        .await
     {
         Ok(provider) => {
             // The handshake advertises RPC methods, not attached-backend support.
@@ -662,8 +658,15 @@ mod tests {
             for phase in 0..5 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
-                let request: serde_json::Value =
-                    serde_json::from_str(&BufReader::new(read).lines().next_line().await.unwrap().unwrap()).unwrap();
+                let request: serde_json::Value = serde_json::from_str(
+                    &BufReader::new(read)
+                        .lines()
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
                 assert_eq!(request["token"], "synthetic-bridge-token");
                 let response = match phase {
                     0 | 4 => {
@@ -690,19 +693,35 @@ mod tests {
                         })
                     }
                 };
-                write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
             }
         });
-        let provider = init_browser_provider(Some(address.clone()), Some("synthetic-bridge-token".into()), true)
-            .await.unwrap().unwrap();
+        let provider = init_browser_provider(
+            Some(address.clone()),
+            Some("synthetic-bridge-token".into()),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!provider.current_capability_report().available);
         assert!(provider.current_capability_report().operations.is_empty());
         assert!(!provider.probe_status().await.0);
         assert!(provider.probe_status().await.0);
-        assert_eq!(provider.current_capability_report().operations, ["pages", "status"]);
+        assert_eq!(
+            provider.current_capability_report().operations,
+            ["pages", "status"]
+        );
         assert!(!provider.probe_status().await.0);
         assert!(provider.current_capability_report().operations.is_empty());
-        assert!(init_browser_provider(Some(address), Some("synthetic-bridge-token".into()), false).await.is_err());
+        assert!(
+            init_browser_provider(Some(address), Some("synthetic-bridge-token".into()), false)
+                .await
+                .is_err()
+        );
         mock.await.unwrap();
     }
 
@@ -723,12 +742,23 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
                 let _ = BufReader::new(read).lines().next_line().await.unwrap();
-                write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
             });
-            assert!(init_browser_provider(Some(address), Some("synthetic-bridge-token".into()), true).await.is_err());
+            assert!(
+                init_browser_provider(Some(address), Some("synthetic-bridge-token".into()), true)
+                    .await
+                    .is_err()
+            );
             mock.await.unwrap();
         }
-        assert!(init_browser_provider(Some("192.0.2.1:17660".into()), None, true).await.is_err());
+        assert!(
+            init_browser_provider(Some("192.0.2.1:17660".into()), None, true)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

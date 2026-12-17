@@ -24,6 +24,8 @@ jobs:
           git rev-parse HEAD
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Dependency startup and fail-closed auth regression
         run: cargo test --locked -p tetherd --bin tetherd -- --nocapture
       - name: Real agent lifecycle and restart regression

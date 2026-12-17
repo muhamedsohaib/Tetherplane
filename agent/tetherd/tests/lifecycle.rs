@@ -168,9 +168,14 @@ fn relay_agent_starts_and_restarts_while_authenticated_browser_backends_are_unav
         while !stop_worker.load(Ordering::SeqCst) {
             match browser.accept() {
                 Ok((mut stream, _)) => {
-                    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
                     let mut line = String::new();
-                    if std::io::BufReader::new(&mut stream).read_line(&mut line).is_err() {
+                    if std::io::BufReader::new(&mut stream)
+                        .read_line(&mut line)
+                        .is_err()
+                    {
                         continue;
                     }
                     let Ok(request) = serde_json::from_str::<Value>(&line) else {
@@ -215,7 +220,9 @@ fn relay_agent_starts_and_restarts_while_authenticated_browser_backends_are_unav
                 .unwrap(),
         );
         assert!(
-            wait_until(Duration::from_secs(8), || connections.load(Ordering::SeqCst) > initial),
+            wait_until(Duration::from_secs(8), || connections
+                .load(Ordering::SeqCst)
+                > initial),
             "browser readiness failure must not prevent relay connection"
         );
         assert!(child.try_wait().unwrap().is_none());
