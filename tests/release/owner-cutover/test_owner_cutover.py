@@ -116,6 +116,40 @@ class OwnerCutoverTests(unittest.TestCase):
             with self.assertRaises(m.GateError): m.save_new(p,{'nonce':'overwrite'})
             self.assertEqual(m.load(p),{'nonce':'previous'})
 
+    def test_browser_dependency_exact_binding(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'token';p.write_text('synthetic-token')
+            plan={'device':'Leno'}
+            for values in [{},{'--browser-bridge':['127.0.0.1:17660']},{'--browser-bridge':['192.0.2.1:17660'],'--browser-bridge-token-file':[str(p)]},{'--browser-bridge':['127.0.0.1:17655'],'--browser-bridge-token-file':[str(p)]}]:
+                with self.assertRaises(m.GateError):m.original_browser_dependency(values,plan)
+            self.assertEqual(m.original_browser_dependency({'--browser-bridge':['127.0.0.1:17660'],'--browser-bridge-token-file':[str(p)]},plan),('127.0.0.1',17660,p))
+    def test_browser_dependency_no_auth_fallback(self):
+        import socketserver,threading
+        with tempfile.TemporaryDirectory() as d:
+            token=Path(d)/'token';token.write_text('synthetic-token')
+            seen=[];phase={'value':'standby'}
+            class Handler(socketserver.StreamRequestHandler):
+                def handle(self):
+                    q=json.loads(self.rfile.readline(65537));seen.append(q['type'])
+                    assert q['token']=='synthetic-token'
+                    if phase['value']=='standby':r=dict(status='error',error=dict(code='capability_unavailable'))
+                    elif phase['value']=='denied':r=dict(status='error',error=dict(code='permission_denied'))
+                    elif q['type']=='handshake':r=dict(status='success',data=dict(operations=['status']))
+                    else:
+                        assert q['capability']=='browser.status'
+                        r=dict(status='success',data=dict(available=True))
+                    self.wfile.write((json.dumps(dict(request_id=q['request_id'],**r))+'\n').encode())
+            with socketserver.TCPServer(('127.0.0.1',0),Handler) as server:
+                worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+                try:
+                    dep=('127.0.0.1',server.server_address[1],token)
+                    self.assertFalse(m.browser_dependency_ready(dep))
+                    phase['value']='ready';self.assertTrue(m.browser_dependency_ready(dep))
+                    phase['value']='denied'
+                    with self.assertRaises(m.GateError):m.browser_dependency_ready(dep)
+                    self.assertEqual(seen,['handshake','handshake','invoke','handshake'])
+                finally:server.shutdown();worker.join(2)
+
     def test_config_gates(self):
         self.assertEqual(m.config_values(['--device-id','Leno','--allow','a','--allow','b'])['--allow'],['a','b'])
         for args in [[],['--device-id'],['--device-id','--bad'],['--device-id','Leno','--device-id','X'],['device-id','Leno']]:

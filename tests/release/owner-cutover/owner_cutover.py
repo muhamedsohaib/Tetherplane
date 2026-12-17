@@ -1,6 +1,7 @@
 """Owner-local, two-phase binary-only Windows agent cutover.
 
-No shell, network, credential export, task creation or permission expansion.
+No shell, external network, credential export, task creation or permission expansion.
+Only authenticated, read-only probes of the original configured loopback browser bridge.
 Only the exact pre-existing task may be stopped/restarted, after separately
 verified preflight and a nonce-bound apply marker. No marker = no cutover.
 """
@@ -10,6 +11,8 @@ import io
 import json
 import os
 import re
+import socket
+import ipaddress
 import shutil
 import struct
 import sys
@@ -402,6 +405,61 @@ def policy_pin(path,plan):
     require(owner.get('principal_id')==plan['principal'] and owner.get('role')=='owner','owner policy binding differs')
 
 
+def original_browser_dependency(values, plan):
+    """Bind rollback to the original protected browser config, never a substitute."""
+    address=values.get('--browser-bridge')
+    tokens=values.get('--browser-bridge-token-file')
+    require(bool(address)==bool(tokens),'incomplete browser dependency configuration')
+    if not address:
+        require(plan['device']!='Leno','Leno original browser dependency missing')
+        return None
+    require(len(address)==len(tokens)==1,'ambiguous browser dependency')
+    host,separator,port=address[0].rpartition(':')
+    try:
+        ip=ipaddress.ip_address(host)
+        port=int(port)
+    except ValueError:raise GateError('invalid original browser dependency endpoint')
+    require(separator and ip.is_loopback and 0<port<65536,'browser dependency must be loopback')
+    if plan['device']=='Leno':
+        require(address==['127.0.0.1:17660'],'unexpected Leno browser dependency')
+    return (str(ip),port,Path(tokens[0]))
+
+
+def browser_dependency_ready(dependency):
+    """Exact token-authenticated handshake/status; no tabs, writes, or token receipts."""
+    if dependency is None:return True
+    host,port,token_path=dependency
+    token=token_path.read_text(encoding='utf-8').strip()
+    require(bool(token) and len(token)<=4096,'original browser token invalid')
+    def rpc(operation):
+        request_id=uuid.uuid4().hex
+        request=dict(type='handshake' if operation=='handshake' else 'invoke',request_id=request_id,token=token)
+        if operation!='handshake':request.update(capability='browser.status',arguments={})
+        try:
+            with socket.create_connection((host,port),timeout=1.5) as s:
+                s.settimeout(1.5)
+                s.sendall((json.dumps(request)+'\n').encode('utf-8'))
+                with s.makefile('rb') as f:line=f.readline(65537)
+        except OSError:return None
+        require(len(line)<=65536,'browser dependency response too large')
+        if not line:return None
+        try:response=json.loads(line)
+        except (ValueError,UnicodeError):raise GateError('browser dependency protocol error')
+        require(isinstance(response,dict) and response.get('request_id')==request_id,'browser dependency response mismatch')
+        if response.get('status')=='success':
+            require(isinstance(response.get('data'),dict),'browser dependency success missing data')
+            return response['data']
+        error=response.get('error') or {}
+        if isinstance(error,dict) and error.get('code') in ('capability_unavailable','disconnected','timeout'):return None
+        raise GateError('browser dependency authorization or protocol failure')
+    hello=rpc('handshake')
+    if hello is None:return False
+    operations=hello.get('operations')
+    require(isinstance(operations,list) and 'status' in operations,'browser dependency handshake incomplete')
+    status=rpc('status')
+    return status is not None and status.get('available') is True
+
+
 def restore_pair(api, targets):
     # Try both restorations independently; never gate restoration on candidate validity.
     errors=[]
@@ -422,6 +480,7 @@ def cutover(plan,raw,api=None):
     stage=live.with_name(live.name+'.stage-'+nonce);quarantine=live.with_name(live.name+'.failed-'+nonce)
     candidate=plan['candidate_sha256']
     profile_path=profile_old_pin=profile_new_pin=profile_backup=profile_stage=profile_quarantine=policy_path=None
+    original_dependency=None
     def assert_protected(profile_pin=None):
         require(api.task_hash(name)==task_hash,'task XML changed')
         require(all(file_pin(api,p)==pin for p,pin in protected.items()),'protected file changed')
@@ -457,6 +516,8 @@ def cutover(plan,raw,api=None):
                 require(same_path(p,plan['expected_profile_path']),'unexpected local profile path')
                 profile_old_pin=file_pin(api,p)
             else: protected[str(p)]=file_pin(api,p)
+        original_dependency=original_browser_dependency(values,plan)
+        require(browser_dependency_ready(original_dependency),'original browser dependency not ready before staging')
         policy_path=Path(values['--state-dir'][0])/'policy'/'synchronized-policy.json'
         policy_pin(policy_path,plan)
         profile_raw=profile_path.read_bytes()
@@ -487,13 +548,17 @@ def cutover(plan,raw,api=None):
         require(running_one(api,name,live)==old_pid and not api.children(old_pid),'agent changed during preflight')
         probe_path=run/'live-probe.pyw'
         with probe_path.open('x',encoding='utf-8',newline='\n') as f: f.write(PROBE_SOURCE)
-        preflight=dict(probe_sha256=digest(probe_path),status='READY_FOR_INDEPENDENT_APPLY',nonce=nonce,device=plan['device'],old_pid=old_pid,old_sha256=old_pin[0],candidate_sha256=candidate,task_hash=task_hash,protected_count=len(protected),protected_unchanged=True,rollback_fixtures=fixture_results,profile_rollback_fixtures=profile_fixture_results,old_principal=plan['old_principal'],new_principal=plan['principal'],profile_old_sha256=profile_old_pin[0],profile_new_sha256=profile_new_pin[0],profile_acl_matches=True,profile_only_principal_changed=True,staged_acl_matches=True,console=api.console(),qualification_granted=False)
+        require(browser_dependency_ready(original_dependency),'original browser dependency not ready at preflight')
+        preflight=dict(original_browser_required=original_dependency is not None,original_browser_ready=True,probe_sha256=digest(probe_path),status='READY_FOR_INDEPENDENT_APPLY',nonce=nonce,device=plan['device'],old_pid=old_pid,old_sha256=old_pin[0],candidate_sha256=candidate,task_hash=task_hash,protected_count=len(protected),protected_unchanged=True,rollback_fixtures=fixture_results,profile_rollback_fixtures=profile_fixture_results,old_principal=plan['old_principal'],new_principal=plan['principal'],profile_old_sha256=profile_old_pin[0],profile_new_sha256=profile_new_pin[0],profile_acl_matches=True,profile_only_principal_changed=True,staged_acl_matches=True,console=api.console(),qualification_granted=False)
         save_new(run/'preflight.json',preflight)
         marker(run/'apply.json',dict(nonce=nonce,preflight_sha256=digest(run/'preflight.json'),candidate_sha256=candidate,profile_new_sha256=profile_new_pin[0],authorized=True),plan.get('apply_timeout',600))
         assert_protected();require(file_pin(api,live)==old_pin and file_pin(api,stage)==new_pin and file_pin(api,profile_stage)==profile_new_pin,'binary/profile pins changed')
         require(running_one(api,name,live)==old_pid and not api.children(old_pid),'active agent children or changed PID')
+        require(browser_dependency_ready(original_dependency),'original browser dependency lost before stop')
         observer=api.observer()
         observer.start()
+        assert_protected()
+        require(running_one(api,name,live)==old_pid and not api.children(old_pid),'agent changed during dependency gate')
         stop_attempted=True
         api.stop(name)
         wait_until(lambda:api.stopped(name,live),20,'original did not exit')
@@ -528,7 +593,13 @@ def cutover(plan,raw,api=None):
                     api.stop(name);wait_until(lambda:api.stopped(name,live),20,'candidate did not exit')
                 restore_pair(api,[(profile_path,profile_backup,profile_quarantine,profile_old_pin,profile_new_pin),(live,backup,quarantine,old_pin,new_pin)])
                 require(file_pin(api,profile_path)==profile_old_pin and file_pin(api,live)==old_pin,'dual original restoration incomplete')
-                if not api.processes(live): api.start(name)
+                status.update(original_hash_verified=True,original_profile_verified=True,original_files_restored=True)
+                assert_protected()
+                if not api.processes(live):
+                    wait_until(lambda:browser_dependency_ready(original_dependency),plan.get('rollback_dependency_timeout',60),'original files restored; browser dependency still unavailable')
+                    status['original_browser_ready_for_rollback']=True
+                    assert_protected()
+                    api.start(name)
                 pid=wait_until(lambda:running_one(api,name,live),25,'original restart failed')
                 status.update(status='ROLLED_BACK',original_pid=pid,original_hash_verified=file_pin(api,live)==old_pin,original_profile_verified=file_pin(api,profile_path)==profile_old_pin)
             except BaseException as rollback_error:

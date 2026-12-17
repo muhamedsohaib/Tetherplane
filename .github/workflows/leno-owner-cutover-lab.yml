@@ -1,8 +1,8 @@
-name: Isolated inheritance-preserving DACL transaction qualification
+name: Isolated original-dependency guarded cutover qualification
 on:
   push:
     branches:
-      - lab/leno-dacl-inheritance-20261216
+      - lab/leno-guarded-dependency-cutover-20261217
 permissions:
   contents: read
 jobs:
