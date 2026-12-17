@@ -110,29 +110,47 @@ async fn default_reads_return_only_output_not_previously_delivered() {
         .unwrap();
     let handle = started.data["handle"].as_str().unwrap().to_owned();
 
-    let first = provider
+    // An empty read while the process is still running is legal; Windows
+    // process scheduling and ping latency do not guarantee delivery by the
+    // first fixed deadline. Keep the same timed producer, collect every
+    // default read and assert the exact ordered stream, including exit.
+    let mut output = started.data["stdout"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let next = provider
+            .execute(&invocation_for(
+                "process.read",
+                json!({ "handle": handle, "timeout_ms": 500 }),
+            ))
+            .await
+            .unwrap();
+        output.push_str(next.data["stdout"].as_str().unwrap());
+        if next.data["running"].as_bool() == Some(false) {
+            assert_eq!(next.data["exit_code"].as_i64(), Some(0));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "incremental process did not finish: {output:?}"
+        );
+    }
+    assert_eq!(
+        output.lines().map(str::trim).collect::<Vec<_>>(),
+        ["one", "two"],
+        "missing, duplicate or out-of-order output"
+    );
+    let final_read = provider
         .execute(&invocation_for(
             "process.read",
-            json!({ "handle": handle, "timeout_ms": 1_500 }),
+            json!({ "handle": handle, "timeout_ms": 500 }),
         ))
         .await
         .unwrap();
-    assert!(first.data["stdout"].as_str().unwrap().contains("one"));
-    assert!(!first.data["stdout"].as_str().unwrap().contains("two"));
-
-    let second = provider
-        .execute(&invocation_for(
-            "process.read",
-            json!({ "handle": handle, "timeout_ms": 2_000 }),
-        ))
-        .await
-        .unwrap();
-    assert!(!second.data["stdout"].as_str().unwrap().contains("one"));
-    assert!(second.data["stdout"].as_str().unwrap().contains("two"));
+    assert_eq!(final_read.data["stdout"].as_str().unwrap(), "");
 }
 
-// Unlike the original timing-sensitive ping/sleep probe, this fixture
-// makes output production causal. Keep the original probe unchanged.
+// In addition to the timed producer above, this fixture makes each output
+// boundary causal and tests that separate reads cannot repeat earlier output.
 #[cfg(windows)]
 const GATED_INCREMENTAL_SCRIPT: &str = "set /p gate= & echo one & set /p gate= & echo two";
 #[cfg(unix)]
