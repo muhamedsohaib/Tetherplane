@@ -32,6 +32,21 @@ jobs:
         run: cargo test --locked -p tetherd --test lifecycle -- --nocapture
       - name: Build exact release-profile GUI agent
         run: cargo build --locked --release -p tetherd --features windows-agentw
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Install locked browser fixture dependencies
+        run: |
+          corepack enable
+          corepack prepare pnpm@10 --activate
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exact GUI binary authenticated dependency lifecycle
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash target/release/tetherd.exe -Algorithm SHA256).Hash
+          node tests/release/exact-browser-dependency-fixture.mjs dependency-proof target/release/tetherd.exe $digest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native direct and controlled nested detachment
         run: python tests/release/windows-launcher-lab.py drive candidate launcher-candidate target/release/tetherd.exe
       - name: Process lifecycle regression
@@ -65,4 +80,12 @@ jobs:
           name: windows-launcher-engineering-candidate
           path: candidate-evidence/
           if-no-files-found: error
+          retention-days: 1
+      - name: Upload exact binary dependency evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-authenticated-dependency-evidence
+          path: dependency-proof/acceptance.json
+          if-no-files-found: warn
           retention-days: 1

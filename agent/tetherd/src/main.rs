@@ -708,7 +708,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!provider.current_capability_report().available);
-        assert!(provider.current_capability_report().operations.is_empty());
+        assert_eq!(
+            provider.current_capability_report().operations,
+            [] as [String; 0]
+        );
         assert!(!provider.probe_status().await.0);
         assert!(provider.probe_status().await.0);
         assert_eq!(
@@ -716,7 +719,10 @@ mod tests {
             ["pages", "status"]
         );
         assert!(!provider.probe_status().await.0);
-        assert!(provider.current_capability_report().operations.is_empty());
+        assert_eq!(
+            provider.current_capability_report().operations,
+            [] as [String; 0]
+        );
         assert!(
             init_browser_provider(Some(address), Some("synthetic-bridge-token".into()), false)
                 .await
