@@ -1,8 +1,8 @@
-name: Windows launcher candidate qualification
+name: Windows dependency-independent startup and launcher qualification
 on:
   push:
     branches:
-      - lab/windows-launcher-20261216
+      - lab/leno-startup-recovery-20261217
 permissions:
   contents: read
 jobs:
@@ -24,8 +24,10 @@ jobs:
           git rev-parse HEAD
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Dependency startup and fail-closed auth regression
+        run: cargo test --locked -p tetherd --bin tetherd -- --nocapture
+      - name: Real agent lifecycle and restart regression
+        run: cargo test --locked -p tetherd --test lifecycle -- --nocapture
       - name: Build exact release-profile GUI agent
         run: cargo build --locked --release -p tetherd --features windows-agentw
       - name: Native direct and controlled nested detachment

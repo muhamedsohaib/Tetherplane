@@ -146,6 +146,88 @@ fn relay_fixture_command(
 }
 
 #[test]
+fn relay_agent_starts_and_restarts_while_authenticated_browser_backends_are_unavailable() {
+    let tmp = TempDir::new("browser-dependency");
+    let state_dir = tmp.path().join("state");
+    let allow_dir = tmp.path().join("allowed");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&allow_dir).unwrap();
+    let cred = write_credential(tmp.path(), "device.cred");
+    let token = tmp.path().join("browser.token");
+    std::fs::write(&token, "synthetic-bridge-token").unwrap();
+
+    let browser = TcpListener::bind("127.0.0.1:0").unwrap();
+    browser.set_nonblocking(true).unwrap();
+    let address = browser.local_addr().unwrap().to_string();
+    let stop_browser = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop_browser);
+    let unavailable_handshakes = Arc::new(AtomicUsize::new(0));
+    let handshakes_worker = Arc::clone(&unavailable_handshakes);
+    let bridge = thread::spawn(move || {
+        use std::io::BufRead;
+        while !stop_worker.load(Ordering::SeqCst) {
+            match browser.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut line = String::new();
+                    if std::io::BufReader::new(&mut stream).read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    assert_eq!(request["token"], "synthetic-bridge-token");
+                    if request["type"] == "handshake" {
+                        handshakes_worker.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        assert_eq!(request["capability"], "browser.status");
+                    }
+                    let reply = json!({
+                        "request_id": request["request_id"],
+                        "status": "error",
+                        "error": {"code": "capability_unavailable", "message": "authenticated browser backends unavailable"}
+                    });
+                    let _ = writeln!(stream, "{reply}");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("bridge accept failed: {error}"),
+            }
+        }
+    });
+    let (port, connections, stop_relay) = spawn_holding_relay_stub(None);
+    let url = format!("ws://127.0.0.1:{port}/device");
+
+    // Real binary startup, then crash/restart against the same state and
+    // unchanged credentials, while the authenticated browser router refuses
+    // readiness. No substitute browser provider or authorization bypass.
+    for _ in 0..2 {
+        let initial = connections.load(Ordering::SeqCst);
+        let mut child = ChildGuard::new(
+            relay_fixture_command(&url, "fixture-device", &cred, &state_dir, &allow_dir)
+                .args(["--browser-bridge", &address])
+                .arg("--browser-bridge-token-file")
+                .arg(&token)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(
+            wait_until(Duration::from_secs(8), || connections.load(Ordering::SeqCst) > initial),
+            "browser readiness failure must not prevent relay connection"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill_and_wait();
+    }
+    assert_eq!(unavailable_handshakes.load(Ordering::SeqCst), 2);
+    stop_relay.store(true, Ordering::SeqCst);
+    stop_browser.store(true, Ordering::SeqCst);
+    bridge.join().unwrap();
+}
+
+#[test]
 fn duplicate_relay_agent_on_same_state_dir_fails_fast_with_lock_exit_code() {
     let tmp = TempDir::new("same-state");
     let state_dir = tmp.path().join("state");

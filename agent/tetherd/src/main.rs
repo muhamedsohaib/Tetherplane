@@ -350,6 +350,10 @@ async fn init_browser_provider(
         token: browser_token,
         timeout_ms: 2_000,
     };
+    // The authenticated combined router may be listening while neither backend
+    // is ready (including after a battery-power transition). Keep relay core
+    // connectivity independent of that availability failure. Authentication,
+    // invalid endpoints and malformed protocol remain fatal; stdio is strict.
     match BrowserProvider::connect_with_retry(
         bridge_config.clone(),
         5,
@@ -370,13 +374,15 @@ async fn init_browser_provider(
             if is_relay_mode
                 && matches!(
                     error.code,
-                    tether_core::ErrorCode::Disconnected | tether_core::ErrorCode::Timeout
+                    tether_core::ErrorCode::Disconnected
+                        | tether_core::ErrorCode::Timeout
+                        | tether_core::ErrorCode::CapabilityUnavailable
                 ) =>
         {
             BrowserProvider::new_reconnectable(bridge_config)
                 .map(|provider| {
                     eprintln!(
-                        "browser bridge not yet listening ({}); registered reconnectable browser provider",
+                        "browser bridge not ready ({}); registered reconnectable browser provider",
                         error.message
                     );
                     Some(Arc::new(provider))
@@ -644,6 +650,86 @@ async fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unavailable_combined_backend_degrades_relay_only_and_recovers() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mock = tokio::spawn(async move {
+            for phase in 0..5 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let request: serde_json::Value =
+                    serde_json::from_str(&BufReader::new(read).lines().next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["token"], "synthetic-bridge-token");
+                let response = match phase {
+                    0 | 4 => {
+                        assert_eq!(request["type"], "handshake");
+                        json!({
+                            "request_id": request["request_id"],
+                            "status": "error",
+                            "error": {"code": "capability_unavailable", "message": "authenticated browser backends unavailable"}
+                        })
+                    }
+                    1 | 3 => {
+                        assert_eq!(request["capability"], "browser.status");
+                        json!({
+                            "request_id": request["request_id"], "status": "success",
+                            "data": {"available": false, "unavailable_reason": "backend stopped",
+                                "capabilities": {"operations": ["status", "pages"]}}
+                        })
+                    }
+                    _ => {
+                        assert_eq!(request["capability"], "browser.status");
+                        json!({
+                            "request_id": request["request_id"], "status": "success",
+                            "data": {"available": true, "capabilities": {"operations": ["status", "pages"]}}
+                        })
+                    }
+                };
+                write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let provider = init_browser_provider(Some(address.clone()), Some("synthetic-bridge-token".into()), true)
+            .await.unwrap().unwrap();
+        assert!(!provider.current_capability_report().available);
+        assert!(provider.current_capability_report().operations.is_empty());
+        assert!(!provider.probe_status().await.0);
+        assert!(provider.probe_status().await.0);
+        assert_eq!(provider.current_capability_report().operations, ["pages", "status"]);
+        assert!(!provider.probe_status().await.0);
+        assert!(provider.current_capability_report().operations.is_empty());
+        assert!(init_browser_provider(Some(address), Some("synthetic-bridge-token".into()), false).await.is_err());
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_browser_auth_and_protocol_errors_still_fail_closed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for response in [
+            r#"{"request_id":"handshake","status":"error","error":{"code":"permission_denied","message":"auth denied"}}"#,
+            r#"{"request_id":"handshake","status":"error","error":{"code":"invalid_arguments","message":"invalid"}}"#,
+            r#"{"request_id":"handshake","status":"success","data":{}}"#,
+            "not-json",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let mock = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let _ = BufReader::new(read).lines().next_line().await.unwrap();
+                write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+            });
+            assert!(init_browser_provider(Some(address), Some("synthetic-bridge-token".into()), true).await.is_err());
+            mock.await.unwrap();
+        }
+        assert!(init_browser_provider(Some("192.0.2.1:17660".into()), None, true).await.is_err());
+    }
 
     #[test]
     fn relay_mode_requires_state_dir_while_stdio_keeps_state_dir_optional() {
