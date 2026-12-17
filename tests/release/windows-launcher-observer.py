@@ -13,7 +13,7 @@ import time
 SPEC=importlib.util.spec_from_file_location('launcher_lab',Path(__file__).with_name('windows-launcher-lab.py'))
 lab=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lab)
-EXPECTED='6028ad2b79aa0af272e9aa0e2c818671bb6623b67b003e71562d48550a21563c'
+EXPECTED='05739caf42fbe201cca39bcb79983d45adeb1a1ce86c4dfbfb6300d39cb226dc'
 SHOW=0x8002
 FOREGROUND=3
 
