@@ -2,7 +2,7 @@ name: Windows launcher independent observer
 on:
   push:
     branches:
-      - lab/windows-launcher-observer-20261216
+      - lab/leno-startup-observer-20261217
 permissions:
   contents: read
   actions: read
@@ -17,7 +17,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: windows-launcher-engineering-candidate
-          run-id: 49770050857
+          run-id: 50039935801
           github-token: ${{ github.token }}
           path: exact-candidate
       - name: Verify exact artifact identity
@@ -26,7 +26,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $m = Get-Content exact-candidate/manifest.json -Raw | ConvertFrom-Json
           $h = (Get-FileHash exact-candidate/tetherd-agentw.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($h -ne '6028ad2b79aa0af272e9aa0e2c818671bb6623b67b003e71562d48550a21563c' -or $m.agent_sha256 -ne $h -or $m.source_commit -ne 'd9ba85205b0548bb32abf4f587c74b06bba43285') { throw 'Candidate identity mismatch' }
+          if ($h -ne '05739caf42fbe201cca39bcb79983d45adeb1a1ce86c4dfbfb6300d39cb226dc' -or $m.agent_sha256 -ne $h -or $m.source_commit -ne '59d95e7081a36c09e9a0e5ea3b38e0d19d5ef043') { throw 'Candidate identity mismatch' }
       - name: Independent desktop event positive control and scoped candidate
         run: |
           python -m py_compile tests/release/windows-launcher-observer.py
