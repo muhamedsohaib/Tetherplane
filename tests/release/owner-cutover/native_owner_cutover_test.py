@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -86,7 +87,23 @@ def scenario(api,base,old,new,mode):
     cred=root/'dummy-credential';cred.write_text('synthetic-fixture-only',encoding='utf-8')
     state=root/'state';state.mkdir();(state/'policy').mkdir()
     (state/'policy'/'synchronized-policy.json').write_text(json.dumps(dict(device_id='CI-FIXTURE',owner_principal_id='test-owner',revision=1,emergency_lockdown=False,owner_policy=dict(principal_id='test-owner',role='owner'))),encoding='utf-8')
-    cfg=root/'args.json';cfg.write_text(json.dumps(['--device-id','CI-FIXTURE','--relay-url','wss://invalid.example/test','--principal-profile',str(profile),'--device-credential-file',str(cred),'--state-dir',str(state),'--allow',str(root)]),encoding='utf-8')
+    browser_token=root/'browser.token';browser_token.write_text('synthetic-fixture-token',encoding='utf-8')
+    dependency={'ready':True,'unavailable_probes':0}
+    class BrowserFixture(socketserver.StreamRequestHandler):
+        def handle(self):
+            q=json.loads(self.rfile.readline(65537))
+            require(q.get('token')=='synthetic-fixture-token','fixture browser authentication failed')
+            if not dependency['ready']:
+                dependency['unavailable_probes']+=1
+                reply=dict(status='error',error=dict(code='capability_unavailable'))
+            elif q['type']=='handshake':reply=dict(status='success',data=dict(operations=['status']))
+            else:
+                require(q.get('capability')=='browser.status','unexpected fixture browser operation')
+                reply=dict(status='success',data=dict(available=True))
+            self.wfile.write((json.dumps(dict(request_id=q['request_id'],**reply))+'\n').encode())
+    bridge=socketserver.TCPServer(('127.0.0.1',0),BrowserFixture)
+    bridge_thread=threading.Thread(target=bridge.serve_forever,daemon=True);bridge_thread.start()
+    cfg=root/'args.json';cfg.write_text(json.dumps(['--device-id','CI-FIXTURE','--relay-url','wss://invalid.example/test','--principal-profile',str(profile),'--device-credential-file',str(cred),'--state-dir',str(state),'--allow',str(root),'--browser-bridge','127.0.0.1:'+str(bridge.server_address[1]),'--browser-bridge-token-file',str(browser_token)]),encoding='utf-8')
     exe=Path(new).read_bytes();raw=synthetic_archive(exe)
     name='TP-CI-Cutover-'+uuid.uuid4().hex
     d=api.scheduler.NewTask(0);d.RegistrationInfo.Description='Disposable Tetherplane CI transaction test'
@@ -112,8 +129,8 @@ def scenario(api,base,old,new,mode):
             return None
         try:old_pid=m.wait_until(stable_idle,25,'fixture stable idle identity unavailable')
         finally:m.save_new(root/'initial-task-observations.json',observed)
-        pins={str(p):m.file_pin(api,p) for p in [live,profile,cred,cfg]};task_hash=api.task_hash(name)
-        plan=dict(home=str(Path.home()),pythonw=sys.executable,receipt_root=str(root/'receipts'),live=str(live),task=name,source_commit='synthetic',workflow_run='synthetic',archive_sha256=m.digest_bytes(raw),candidate_sha256=m.digest_bytes(exe),old_sha256=m.digest(live),allowed_config_paths=[str(cfg)],device='CI-FIXTURE',old_principal='legacy-owner',principal='test-owner',expected_profile=original_profile,expected_profile_path=str(profile),expected_capability_count=1,expected_root_count=1,policy_revision=1,apply_timeout=3 if mode=='no_apply' else 30,accept_timeout=3 if mode=='rollback' else 30)
+        pins={str(p):m.file_pin(api,p) for p in [live,profile,cred,cfg,browser_token]};task_hash=api.task_hash(name)
+        plan=dict(home=str(Path.home()),pythonw=sys.executable,receipt_root=str(root/'receipts'),live=str(live),task=name,source_commit='synthetic',workflow_run='synthetic',archive_sha256=m.digest_bytes(raw),candidate_sha256=m.digest_bytes(exe),old_sha256=m.digest(live),allowed_config_paths=[str(cfg)],device='CI-FIXTURE',old_principal='legacy-owner',principal='test-owner',expected_profile=original_profile,expected_profile_path=str(profile),expected_capability_count=1,expected_root_count=1,policy_revision=1,apply_timeout=3 if mode=='no_apply' else 30,accept_timeout=3 if mode=='rollback' else 30,rollback_dependency_timeout=10)
         errors=[];stop_controller=threading.Event()
         def controller():
             try:
@@ -124,8 +141,10 @@ def scenario(api,base,old,new,mode):
                 pre=m.wait_until(find,30,'preflight missing');run=pre.parent;p=m.load(pre)
                 require(p['staged_acl_matches'] and p['rollback_fixtures']==['after-backup','after-install','None'],'preflight did not qualify rollback')
                 require(p['profile_rollback_fixtures']==['after-backup','after-install','None'] and p['profile_only_principal_changed'] and p['profile_acl_matches'],'profile qualification missing')
+                require(p['original_browser_required'] and p['original_browser_ready'],'browser dependency preflight missing')
+                if mode=='dependency_loss_before_apply':dependency['ready']=False
                 m.save_new(run/'apply.json',dict(nonce=p['nonce'],preflight_sha256=m.digest(pre),candidate_sha256=plan['candidate_sha256'],profile_new_sha256=p['profile_new_sha256'],authorized=True))
-                if mode in ('rollback','profile_after_backup','profile_after_install'):return
+                if mode in ('rollback','profile_after_backup','profile_after_install','dependency_loss_before_apply','rollback_dependency_recovers'):return
                 proof=m.wait_until(lambda:m.load(run/'candidate-running.json') if (run/'candidate-running.json').exists() else None,45,'candidate-running missing')
                 trigger=root/'probe-request.tmp'
                 trigger.write_text('\n'.join([sys.executable,str(run/'live-probe.pyw'),p['nonce']]),encoding='utf-8');trigger.rename(root/'probe-request.txt')
@@ -136,6 +155,10 @@ def scenario(api,base,old,new,mode):
         thread=threading.Thread(target=controller,daemon=True);thread.start()
         old_switch=m.switch
         def injected(api_arg,live_arg,stage,backup,op,np,fault=None):
+            if live_arg==profile and mode=='rollback_dependency_recovers':
+                dependency['ready']=False
+                timer=threading.Timer(3,lambda:dependency.update(ready=True));timer.daemon=True;timer.start()
+                return old_switch(api_arg,live_arg,stage,backup,op,np,'after-install')
             if live_arg==profile and mode in ('profile_after_backup','profile_after_install'):
                 return old_switch(api_arg,live_arg,stage,backup,op,np,mode.removeprefix('profile_').replace('_','-'))
             return old_switch(api_arg,live_arg,stage,backup,op,np,fault)
@@ -144,7 +167,7 @@ def scenario(api,base,old,new,mode):
         finally: m.switch=old_switch
         thread.join(2)
         report=dict(mode=mode,result=result,controller_errors=errors,controller_finished=not thread.is_alive(),initial_task_observations=observed[-4:])
-        expected={'accepted':'ACCEPTED_LENO_SCOPED_PILOT','rollback':'ROLLED_BACK','no_apply':'ABORTED_BEFORE_STOP','profile_after_backup':'ROLLED_BACK','profile_after_install':'ROLLED_BACK'}[mode]
+        expected={'accepted':'ACCEPTED_LENO_SCOPED_PILOT','rollback':'ROLLED_BACK','no_apply':'ABORTED_BEFORE_STOP','profile_after_backup':'ROLLED_BACK','profile_after_install':'ROLLED_BACK','dependency_loss_before_apply':'ABORTED_BEFORE_STOP','rollback_dependency_recovers':'ROLLED_BACK'}[mode]
         guard=next(Path(plan['receipt_root']).glob('run-*/process-guard.json'),None)
         if guard:report['process_guard']=m.load(guard)
         require(result['status']==expected,repr(report))
@@ -160,13 +183,21 @@ def scenario(api,base,old,new,mode):
         report['profile_and_acl_verified']=True
         require(m.digest(live)==(plan['candidate_sha256'] if mode=='accepted' else plan['old_sha256']),'unexpected final binary')
         require(api.acl(live)==pins[str(live)][1],'final ACL changed')
-        if mode=='no_apply':require(m.running_one(api,name,live)==old_pid,'no-apply changed live process')
+        if mode in ('no_apply','dependency_loss_before_apply'):
+            require(m.running_one(api,name,live)==old_pid,'pre-stop abort changed live process')
         else:require(m.running_one(api,name,live)!=old_pid,'expected fresh process')
+        if mode in ('dependency_loss_before_apply','rollback_dependency_recovers'):
+            require(dependency['unavailable_probes']>0,'dependency failure was not actually observed')
+            if mode=='rollback_dependency_recovers':
+                require(result.get('original_files_restored') and result.get('original_browser_ready_for_rollback'),'rollback readiness gate missing')
+            report['dependency_loss_observed']=True
+        report['dependency_probes_unavailable']=dependency['unavailable_probes']
         report['task_and_protected_unchanged']=True;report['final_binary_and_acl_match']=True
         run=next(Path(plan['receipt_root']).glob('run-*'))
         if (run/'observer-report.json').exists():report['observer']=m.load(run/'observer-report.json')
         return report
     finally:
+        bridge.shutdown();bridge.server_close();bridge_thread.join(2)
         task=api.task(name)
         if task.GetInstances(0).Count:
             api.stop(name);m.wait_until(lambda:api.stopped(name,live),25,'fixture stop failed')
@@ -178,7 +209,7 @@ def parent(root,old,new):
     try:
         api=m.Windows();require(m.console_clean(api.console()),'GUI parent not console-free')
         report['dacl_matrix']=dacl_fixture_matrix(api,root)
-        for mode in ['no_apply','profile_after_backup','profile_after_install','rollback','accepted']:
+        for mode in ['no_apply','dependency_loss_before_apply','profile_after_backup','profile_after_install','rollback_dependency_recovers','rollback','accepted']:
             report['cases'].append(scenario(api,root,old,new,mode))
         report['status']='NATIVE_OWNER_TRANSACTION_FIXTURES_PASS'
     except BaseException as e:
