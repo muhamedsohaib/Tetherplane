@@ -99,6 +99,16 @@ Do not put credentials, bearer tokens, browser cookies, or device secrets in Git
 
 See CONTRIBUTING.md. Tetherplane development uses written plans for multi-step work, strict TDD for implementation, systematic root-cause debugging, and fresh verification before completion claims.
 
+## Browser compatibility
+
+This project is tested with BrowserStack.
+
+Initial coverage (2026-12-29): a manual mobile Safari smoke test of the public repository documentation confirmed that the README loads and renders legibly. Tetherplane runtime, browser automation, and permission enforcement have not yet been tested using BrowserStack.
+
 ## License
 
-Licensed under either Apache License 2.0 (LICENSE-APACHE) or MIT (LICENSE-MIT), at your option.
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT), at your option.
+
+SPDX license expression: `Apache-2.0 OR MIT`.
+
+See [LICENSE](LICENSE) for the existing dual-license declaration.
