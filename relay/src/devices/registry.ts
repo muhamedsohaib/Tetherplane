@@ -1,11 +1,10 @@
+import { randomBytes, randomUUID, createHash, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
 import {
-  createHash,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual,
-} from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import path from "node:path";
+  SerializedJsonFileWriter,
+  type PersistFileOps,
+} from "../persistence/atomic-json.ts";
 
 type DeviceRecord = {
   deviceId: string;
@@ -34,30 +33,68 @@ export type DeviceBinding = {
   revokedAt: string | null;
 };
 
+export const DEFAULT_MAX_PENDING_PAIRINGS = 128;
+
+export class PairingCapacityError extends Error {
+  readonly code = "rate_limited";
+  constructor(message = "pending pairing queue capacity exceeded") {
+    super(message);
+    this.name = "PairingCapacityError";
+  }
+}
+
 export class DeviceRegistry {
   readonly #stateFile: string | null;
   readonly #devices = new Map<string, DeviceRecord>();
   readonly #pendingByCode = new Map<string, PendingPairing>();
+  readonly #lastAuthenticatedAt = new Map<string, number>();
   readonly #pairingTtlMs: number;
+  readonly #maxPendingPairings: number;
+  readonly #writer: SerializedJsonFileWriter | null;
+  #writeTail: Promise<void> = Promise.resolve();
+
+  #withWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.#writeTail.then(task);
+    this.#writeTail = run.then(() => {}, () => {});
+    return run;
+  }
 
   private constructor(options: {
     stateFile?: string;
     pairingTtlMs?: number;
+    maxPendingPairings?: number;
+    persistOps?: PersistFileOps;
   }) {
     this.#stateFile = options.stateFile ?? null;
     this.#pairingTtlMs = options.pairingTtlMs ?? 10 * 60_000;
+    const maxPending = options.maxPendingPairings ?? DEFAULT_MAX_PENDING_PAIRINGS;
+    if (!Number.isSafeInteger(maxPending) || maxPending < 1) {
+      throw new Error("maxPendingPairings must be a positive integer");
+    }
+    this.#maxPendingPairings = maxPending;
+    this.#writer = this.#stateFile
+      ? new SerializedJsonFileWriter(this.#stateFile, options.persistOps)
+      : null;
   }
 
   static async open(
     options: {
       stateFile?: string;
       pairingTtlMs?: number;
+      maxPendingPairings?: number;
+      persistOps?: PersistFileOps;
     } = {},
   ): Promise<DeviceRegistry> {
     const registry = new DeviceRegistry(options);
     await registry.#load();
     return registry;
   }
+
+  pendingPairingCount(): number {
+    this.#pruneExpiredPending();
+    return this.#pendingByCode.size;
+  }
+
   async startPairing(input: {
     deviceId: string;
     credentialHash: string;
@@ -73,12 +110,18 @@ export class DeviceRegistry {
       throw new Error("device is already paired and must be revoked before re-pairing");
     }
 
+    const now = Date.now();
+    this.#pruneExpiredPending(now);
+    if (this.#pendingByCode.size >= this.#maxPendingPairings) {
+      throw new PairingCapacityError();
+    }
+
     const pending: PendingPairing = {
       pairingId: randomUUID(),
       userCode: pairingCode(),
       deviceId: input.deviceId,
       credentialHash: input.credentialHash.toLowerCase(),
-      expiresAt: Date.now() + this.#pairingTtlMs,
+      expiresAt: now + this.#pairingTtlMs,
     };
     this.#pendingByCode.set(pending.userCode, pending);
     return {
@@ -92,24 +135,36 @@ export class DeviceRegistry {
     accountId: string;
     userCode: string;
   }): Promise<DeviceBinding> {
-    validateAccountId(input.accountId);
-    const pending = this.#pendingByCode.get(input.userCode);
-    if (!pending || pending.expiresAt <= Date.now()) {
-      if (pending) this.#pendingByCode.delete(input.userCode);
-      throw new Error("pairing code is invalid or expired");
-    }
-    this.#pendingByCode.delete(input.userCode);
-
-    const record: DeviceRecord = {
-      deviceId: pending.deviceId,
-      accountId: input.accountId,
-      credentialHash: pending.credentialHash,
-      pairedAt: new Date().toISOString(),
-      revokedAt: null,
-    };
-    this.#devices.set(record.deviceId, record);
-    await this.#persist();
-    return publicBinding(record);
+    return this.#withWrite(async () => {
+      validateAccountId(input.accountId);
+      const now = Date.now();
+      this.#pruneExpiredPending(now);
+      const pending = this.#pendingByCode.get(input.userCode);
+      if (!pending || pending.expiresAt <= now) {
+        if (pending) this.#pendingByCode.delete(input.userCode);
+        throw new Error("pairing code is invalid or expired");
+      }
+      // Recheck at approval, not just at code creation. A competing
+      // pending code must never replace an already paired device.
+      const current = this.#devices.get(pending.deviceId);
+      if (current && current.revokedAt === null) {
+        throw new Error("device is already paired and must be revoked before re-pairing");
+      }
+      const record: DeviceRecord = {
+        deviceId: pending.deviceId,
+        accountId: input.accountId,
+        credentialHash: pending.credentialHash,
+        pairedAt: new Date().toISOString(),
+        revokedAt: null,
+      };
+      // Commit before making the pairing visible or consuming its code.
+      await this.#persist(record);
+      this.#devices.set(record.deviceId, record);
+      for (const [code, entry] of this.#pendingByCode) {
+        if (entry.deviceId === record.deviceId) this.#pendingByCode.delete(code);
+      }
+      return publicBinding(record);
+    });
   }
 
   async authenticateDevice(
@@ -136,21 +191,26 @@ export class DeviceRegistry {
     ) {
       return null;
     }
+    this.#lastAuthenticatedAt.set(deviceId, Date.now());
     return record.accountId;
   }
   async revokeDevice(input: {
     accountId: string;
     deviceId: string;
   }): Promise<DeviceBinding> {
-    const record = this.#devices.get(input.deviceId);
-    if (!record || record.accountId !== input.accountId) {
-      throw new Error("device is not owned by this account");
-    }
-    if (record.revokedAt === null) {
-      record.revokedAt = new Date().toISOString();
+    return this.#withWrite(async () => {
+      const record = this.#devices.get(input.deviceId);
+      if (!record || record.accountId !== input.accountId) {
+        throw new Error("device is not owned by this account");
+      }
+      if (record.revokedAt === null) {
+        record.revokedAt = new Date().toISOString();
+      }
+      // Keep denial effective in memory on failure. A repeated revoke
+      // must retry persistence, rather than report a durable success.
       await this.#persist();
-    }
-    return publicBinding(record);
+      return publicBinding(record);
+    });
   }
 
   getDevice(deviceId: string): DeviceBinding | null {
@@ -162,6 +222,23 @@ export class DeviceRegistry {
     return [...this.#devices.values()]
       .filter((record) => record.accountId === accountId)
       .map(publicBinding);
+  }
+
+  lastAuthenticatedAt(deviceId: string): number | null {
+    return this.#lastAuthenticatedAt.get(deviceId) ?? null;
+  }
+
+  async flush(): Promise<void> {
+    await this.#writeTail;
+    await this.#writer?.flush();
+  }
+
+  #pruneExpiredPending(now = Date.now()): void {
+    for (const [code, entry] of this.#pendingByCode) {
+      if (entry.expiresAt <= now) {
+        this.#pendingByCode.delete(code);
+      }
+    }
   }
 
   async #load(): Promise<void> {
@@ -185,22 +262,16 @@ export class DeviceRegistry {
     }
   }
 
-  async #persist(): Promise<void> {
-    if (!this.#stateFile) return;
-    await mkdir(path.dirname(this.#stateFile), { recursive: true });
+  async #persist(replacement?: DeviceRecord): Promise<void> {
+    if (!this.#writer) return;
+    const devices = new Map(this.#devices);
+    if (replacement) devices.set(replacement.deviceId, replacement);
     const state: RegistryState = {
       version: 1,
-      devices: [...this.#devices.values()].sort((a, b) =>
-        a.deviceId.localeCompare(b.deviceId),
-      ),
+      devices: [...devices.values()].sort((a, b) => a.deviceId.localeCompare(b.deviceId)),
     };
-    const temporary = `${this.#stateFile}.tmp-${process.pid}`;
-    await writeFile(
-      temporary,
-      JSON.stringify(state, null, 2) + "\n",
-      { encoding: "utf8", mode: 0o600 },
-    );
-    await rename(temporary, this.#stateFile);
+    const content = JSON.stringify(state, null, 2) + "\n";
+    await this.#writer.write(() => content);
   }
 }
 export function hashDeviceCredential(secret: string): string {

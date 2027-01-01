@@ -10,21 +10,34 @@ mod write;
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::json;
 use tether_core::{
-    CapabilityError, CapabilityProvider, ErrorCode, InvocationEnvelope, ProviderResult,
-    VerificationStatus,
+    CapabilityError, CapabilityProvider, ErrorCode, InvocationEnvelope, LocalPolicyBroker,
+    ProviderResult, VerificationStatus,
 };
 
-#[derive(Debug, Default)]
-pub struct FilesystemProvider;
+#[derive(Default)]
+pub struct FilesystemProvider {
+    /// When wired by the runtime, descendants (list entries, moved
+    /// directory contents) are authorized with the same policy as
+    /// top-level requests; router-only checks see endpoints, not children.
+    policy: Option<Arc<LocalPolicyBroker>>,
+}
 
 impl FilesystemProvider {
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self { policy: None }
+    }
+
+    #[must_use]
+    pub fn with_policy(policy: Arc<LocalPolicyBroker>) -> Self {
+        Self {
+            policy: Some(policy),
+        }
     }
 }
 
@@ -43,15 +56,25 @@ impl CapabilityProvider for FilesystemProvider {
             .strip_prefix("filesystem.")
             .ok_or_else(|| invalid_arguments("capability must use the filesystem namespace"))?;
 
+        let allowed = |path: &Path, write: bool| {
+            self.policy.as_ref().map_or(true, |broker| {
+                broker.filesystem_candidate_allowed(
+                    invocation.principal_id.as_deref(),
+                    invocation.device_id.as_deref(),
+                    path,
+                    write,
+                )
+            })
+        };
         let data = match operation {
             "read" => read::read(&invocation.arguments, invocation.response_mode.clone())?,
             "read_many" => read::read_many(&invocation.arguments, &invocation.response_mode)?,
-            "list" => list::list(&invocation.arguments)?,
+            "list" => list::list(&invocation.arguments, &allowed)?,
             "info" => list::info(&invocation.arguments)?,
             "write" => write::write(&invocation.arguments)?,
             "append" => write::append(&invocation.arguments)?,
             "mkdir" => write::mkdir(&invocation.arguments)?,
-            "move" => write::move_path(&invocation.arguments)?,
+            "move" => write::move_path(&invocation.arguments, &allowed)?,
             "patch" => patch::patch(&invocation.arguments)?,
             _ => {
                 return Err(CapabilityError {

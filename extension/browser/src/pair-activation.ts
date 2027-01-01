@@ -54,3 +54,45 @@ export function isBrowserConnectMessage(
       BROWSER_CONNECT_MESSAGE_TYPE
   );
 }
+export const BROWSER_CONNECTION_STATUS_MESSAGE_TYPE =
+  "tetherplane.browser.connection_status";
+
+export type BrowserConnectionState =
+  | "connected"
+  | "reconnecting"
+  | "unpaired"
+  | "unknown";
+
+export function isBrowserConnectionStatusMessage(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "type" in value &&
+    value.type === BROWSER_CONNECTION_STATUS_MESSAGE_TYPE
+  );
+}
+
+export async function readBrowserConnectionState(
+  sendMessage: (message: Record<string, unknown>) => Promise<unknown>,
+): Promise<BrowserConnectionState> {
+  try {
+    const reply = await sendMessage({ type: BROWSER_CONNECTION_STATUS_MESSAGE_TYPE });
+    if (
+      typeof reply === "object" &&
+      reply !== null &&
+      !Array.isArray(reply) &&
+      "ok" in reply &&
+      reply.ok === true &&
+      "state" in reply &&
+      (reply.state === "connected" ||
+        reply.state === "reconnecting" ||
+        reply.state === "unpaired")
+    ) {
+      return reply.state;
+    }
+  } catch {
+    // Do not attempt a fresh pairing when the current state is unknown.
+  }
+  return "unknown";
+}

@@ -16,8 +16,11 @@ test("MV3 manifest exposes only browser-control permissions required by B4", asy
     service_worker: "dist/background.js",
     type: "module",
   });
+  const icons = { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" };
+  assert.deepEqual(manifest.icons, icons);
   assert.deepEqual(manifest.action, {
     default_popup: "pair.html",
+    default_icon: icons,
   });
 
   const permissions = manifest.permissions as string[];

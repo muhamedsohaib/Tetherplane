@@ -7,7 +7,10 @@ use tether_core::CapabilityError;
 
 use crate::{invalid_arguments, io_error};
 
-pub(crate) fn list(arguments: &Value) -> Result<Value, CapabilityError> {
+pub(crate) fn list(
+    arguments: &Value,
+    allowed: &dyn Fn(&Path, bool) -> bool,
+) -> Result<Value, CapabilityError> {
     let root = path_argument(arguments, "path")?;
     let depth = optional_usize(arguments, "depth")?.unwrap_or(1);
     let metadata = fs::metadata(&root).map_err(|error| io_error(&root, &error))?;
@@ -18,7 +21,7 @@ pub(crate) fn list(arguments: &Value) -> Result<Value, CapabilityError> {
     }
 
     let mut entries = Vec::new();
-    walk(&root, &root, 1, depth, &mut entries)?;
+    walk(&root, &root, 1, depth, &mut entries, allowed)?;
     entries.sort_by(|left, right| {
         left["relative_path"]
             .as_str()
@@ -65,6 +68,7 @@ fn walk(
     current_depth: usize,
     max_depth: usize,
     entries: &mut Vec<Value>,
+    allowed: &dyn Fn(&Path, bool) -> bool,
 ) -> Result<(), CapabilityError> {
     if current_depth > max_depth {
         return Ok(());
@@ -79,6 +83,11 @@ fn walk(
     for child in children {
         let path = child.path();
         let file_type = child.file_type().map_err(|error| io_error(&path, &error))?;
+        // Nested exclusions bind descendants: unauthorized children are
+        // neither disclosed nor descended into.
+        if !allowed(&path, false) {
+            continue;
+        }
         let relative = path
             .strip_prefix(root)
             .map_err(|_| invalid_arguments("listed entry escaped the requested root"))?;
@@ -96,6 +105,7 @@ fn walk(
                 current_depth.saturating_add(1),
                 max_depth,
                 entries,
+                allowed,
             )?;
         }
     }

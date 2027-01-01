@@ -17,15 +17,22 @@ $stage = Join-Path $root "package"
 $install = Join-Path $root "install"
 $state = Join-Path $root "state"
 $allow = Join-Path $root "allowed"
+$taskStore = Join-Path $root "tasks.json"
+$runStore = Join-Path $root "run.json"
+$startup = Join-Path $root "startup"
+$taskName = "Tetherplane smoke " + [guid]::NewGuid().ToString("N")
 $supervisorProcess = $null
 
 try {
-    New-Item -ItemType Directory -Force -Path $root,$allow | Out-Null
+    New-Item -ItemType Directory -Force -Path $root,$allow,$startup | Out-Null
 
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $packageScript -OutputPath $stage -SkipBuild
     if ($LASTEXITCODE -ne 0) {
         throw "package script failed with exit code $LASTEXITCODE"
     }
+
+    & (Join-Path $repo "tests\release\windows-update-public-trust.ps1")
+    & (Join-Path $repo "tests\release\windows-native-config-validation.ps1") -TetherdPath (Join-Path $stage "bin\tetherd.exe")
 
     foreach ($relative in @(
         "bin\tetherd.exe",
@@ -37,6 +44,7 @@ try {
         "protocol\schemas\result.schema.json",
         "launch\tetherplane-mcp.ps1",
         "launch\tetherplane-agent.ps1",
+        "launch\provision-update-trust.ps1",
         "install-windows.ps1",
         "install-model-worker-windows.ps1",
         "uninstall-windows.ps1",
@@ -109,9 +117,13 @@ try {
         $supervisorProcess = $null
     }
 
-    & $installScript -PackagePath $stage -InstallPrefix $install -StateDir $state
+    & $installScript -PackagePath $stage -InstallPrefix $install -StateDir $state -ExpectedManifestSha256 (Get-FileHash -LiteralPath $manifestPath).Hash -ScheduledTaskName $taskName -TaskStorePath $taskStore -RunRegistryPath $runStore -StartupDir $startup
     if ($LASTEXITCODE -ne 0) {
         throw "install script failed with exit code $LASTEXITCODE"
+    }
+
+    foreach ($name in @("update-trust.json", "update-trust-private.log")) {
+        if (Test-Path -LiteralPath (Join-Path (Join-Path $install "config") $name)) { throw "fresh install unexpectedly provisioned update trust" }
     }
 
     $installedTetherd = Join-Path $install "bin\tetherd.exe"
@@ -136,7 +148,7 @@ try {
     $sentinel = Join-Path $state "preserve-me.txt"
     Set-Content -LiteralPath $sentinel -Value "preserve" -NoNewline
 
-    & $uninstallScript -InstallPrefix $install
+    & $uninstallScript -InstallPrefix $install -ScheduledTaskName $taskName -TaskStorePath $taskStore -RunRegistryPath $runStore -StartupDir $startup
     if ($LASTEXITCODE -ne 0) {
         throw "uninstall script failed with exit code $LASTEXITCODE"
     }

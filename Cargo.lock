@@ -1251,6 +1251,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "rand",
  "rustls",
  "serde",
  "serde_json",
@@ -1262,9 +1263,11 @@ dependencies = [
  "tether-process-provider",
  "tether-search-provider",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "uuid",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

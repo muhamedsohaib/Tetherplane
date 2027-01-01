@@ -89,6 +89,13 @@ export async function startExtensionPairingBroker(options: {
       return;
     }
 
+    // Body parsing yields to other requests. Recheck the one-shot gate and
+    // consume synchronously before any further await, even with overlapping POSTs.
+    if (consumed) {
+      setCors(response, origin);
+      sendJson(response, 410, { error: "pairing_consumed" });
+      return;
+    }
     consumed = true;
     await options.onPaired?.(extensionId);
 
@@ -129,6 +136,9 @@ export async function startExtensionPairingBroker(options: {
             resolve();
           }
         });
+        // This broker is disposable. An incomplete local request must not
+        // delay authenticated bridge activation or shutdown.
+        server.closeAllConnections();
       });
     },
   };

@@ -206,6 +206,7 @@ async function jsonRequest(
 }> {
   const response = await fetch(base + pathname, {
     method: options.method,
+    signal: AbortSignal.timeout(5_000),
     headers: {
       accept: "application/json",
       ...(options.body

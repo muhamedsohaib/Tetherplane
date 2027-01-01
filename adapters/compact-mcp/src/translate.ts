@@ -74,6 +74,13 @@ function canonicalCapability(
     }
   }
 
+  // Compatibility alias: models habitually ask for `list_tabs`; the
+  // canonical browser operation is `pages`. Compatibility belongs at
+  // the adapter boundary, before policy checks.
+  if (tool === "browser" && operation === "list_tabs") {
+    return "browser.pages";
+  }
+
   return `${tool}.${operation}`;
 }
 

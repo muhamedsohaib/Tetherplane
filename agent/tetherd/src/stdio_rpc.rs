@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::audit::EvidenceContext;
 use crate::runtime::AgentRuntime;
 
 pub async fn serve(runtime: Arc<AgentRuntime>) -> io::Result<()> {
@@ -34,7 +35,14 @@ pub async fn serve(runtime: Arc<AgentRuntime>) -> io::Result<()> {
         let runtime = Arc::clone(&runtime);
         let stdout = Arc::clone(&stdout);
         requests.spawn(async move {
-            let result = runtime.execute(invocation).await;
+            // S7 transport wiring: stdio has no connection generation or
+            // route, so those stay explicit observation gaps.
+            let context = EvidenceContext {
+                transport: Some("stdio-rpc".to_owned()),
+                generation: None,
+                route_id: None,
+            };
+            let result = runtime.execute_with_context(invocation, &context).await;
             write_result(&stdout, &result).await
         });
     }

@@ -10,6 +10,7 @@ import { BridgeLoopCoordinator } from "./bridge-loop.ts";
 import { ExtensionTabController } from "./index.ts";
 import {
   isBrowserConnectMessage,
+  isBrowserConnectionStatusMessage,
 } from "./pair-activation.ts";
 import {
   ChromePageAgent,
@@ -27,6 +28,22 @@ const RECONNECT_DELAY_MS = 1_000;
 
 const sessionStorage =
   chrome.storage.session as unknown as ChromeStorageArea;
+
+let activeBridgeSession: ExtensionBridgeClient | null = null;
+
+async function browserConnectionStatus(): Promise<{
+  ok: true;
+  state: "connected" | "reconnecting" | "unpaired";
+}> {
+  if (activeBridgeSession?.authenticated) {
+    return { ok: true, state: "connected" };
+  }
+  const config = await loadExtensionLaunchConfig(sessionStorage);
+  if (activeBridgeSession?.authenticated) {
+    return { ok: true, state: "connected" };
+  }
+  return { ok: true, state: config ? "reconnecting" : "unpaired" };
+}
 
 const controllerPromise = initializeController();
 
@@ -52,6 +69,20 @@ const bridgeLoop = new BridgeLoopCoordinator({
 
 chrome.runtime.onMessage.addListener(
   (message, _sender, sendResponse) => {
+    if (isBrowserConnectionStatusMessage(message)) {
+      if (
+        _sender.id !== chrome.runtime.id ||
+        (_sender.url && !_sender.url.startsWith(chrome.runtime.getURL("")))
+      ) {
+        sendResponse({ ok: false, error: "Local extension context required" });
+        return false;
+      }
+      void browserConnectionStatus().then(
+        sendResponse,
+        () => sendResponse({ ok: false, error: "Connection status unavailable" }),
+      );
+      return true;
+    }
     if (isBrowserConnectMessage(message)) {
       void bridgeLoop.ensureRunning().then(
         (started) => {
@@ -182,14 +213,16 @@ async function runBridgeLoop(
           operationalAgent,
         });
 
+      const pages = await controller.syncTabs();
       session.send({
         type: "event",
         event: "extension_ready",
         data: {
-          pages: controller.pages(),
+          pages,
         },
       });
 
+      activeBridgeSession = session;
       await runtime.run();
     } catch (error) {
       console.warn(
@@ -197,6 +230,7 @@ async function runBridgeLoop(
         error,
       );
     } finally {
+      if (activeBridgeSession === session) activeBridgeSession = null;
       await operationalAgent
         ?.close()
         .catch(() => undefined);

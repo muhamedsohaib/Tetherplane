@@ -356,3 +356,134 @@ async fn patch_exactly_two_matches_succeeds_when_two_are_expected() {
     assert_eq!(result.data["replacements"].as_u64(), Some(2));
     assert_eq!(result.data["changes"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn list_hides_denied_descendants_when_policy_wired() {
+    use std::collections::BTreeSet;
+    use tether_core::{
+        FilesystemAccess, FilesystemMode, FilesystemRootRule, LocalPolicyBroker, LocalPolicyConfig,
+        PrincipalPermissionSet, PrincipalRole, SynchronizedDevicePolicy, ToolFamily,
+    };
+    let temp = TempDir::new().unwrap();
+    let data = temp.path().join("data");
+    let secrets = data.join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    fs::write(data.join("public.txt"), "p").unwrap();
+    fs::write(secrets.join("key.txt"), "k").unwrap();
+
+    let broker = LocalPolicyBroker::new(LocalPolicyConfig::new(vec![temp.path().to_path_buf()]));
+    broker.set_synchronized_policy(Some(SynchronizedDevicePolicy {
+        device_id: "Leno".into(),
+        owner_account_id: "account-a".into(),
+        owner_principal_id: "human:owner".into(),
+        revision: 2,
+        updated_at_ms: 0,
+        updated_by: "human:owner".into(),
+        reason: "test".into(),
+        emergency_lockdown: false,
+        owner_policy: PrincipalPermissionSet {
+            principal_id: "human:owner".into(),
+            role: PrincipalRole::Owner,
+            profile_id: "custom".into(),
+            universal_permissions: true,
+            allowed_families: ToolFamily::all_set(),
+            denied_families: BTreeSet::new(),
+            allowed_capabilities: BTreeSet::new(),
+            denied_capabilities: BTreeSet::new(),
+            allowed_roots: vec![data.clone()],
+            denied_roots: vec![secrets.clone()],
+            filesystem_rules: vec![
+                FilesystemRootRule {
+                    path: data.clone(),
+                    access: FilesystemAccess::ReadWrite,
+                },
+                FilesystemRootRule {
+                    path: secrets.clone(),
+                    access: FilesystemAccess::Denied,
+                },
+            ],
+            filesystem_mode: FilesystemMode::Restricted,
+            allow_destructive: true,
+        },
+        operator_policies: std::collections::BTreeMap::new(),
+    }));
+    let provider = FilesystemProvider::with_policy(std::sync::Arc::new(broker));
+    let mut inv = invocation("filesystem.list", json!({ "path": data, "depth": 3 }));
+    inv.principal_id = Some("human:owner".into());
+    let result = provider.execute(&inv).await.unwrap();
+    let relatives: Vec<&str> = result.data["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["relative_path"].as_str().unwrap())
+        .collect();
+    assert!(relatives.contains(&"public.txt"), "got {relatives:?}");
+    assert!(
+        !relatives.iter().any(|r| r.contains("secrets")),
+        "denied subtree leaked: {relatives:?}"
+    );
+}
+
+#[tokio::test]
+async fn move_rejects_directory_containing_denied_descendant() {
+    use std::collections::BTreeSet;
+    use tether_core::{
+        FilesystemAccess, FilesystemMode, FilesystemRootRule, LocalPolicyBroker, LocalPolicyConfig,
+        PrincipalPermissionSet, PrincipalRole, SynchronizedDevicePolicy, ToolFamily,
+    };
+    let temp = TempDir::new().unwrap();
+    let data = temp.path().join("data");
+    let secrets = data.join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    fs::write(secrets.join("key.txt"), "k").unwrap();
+    let dest = temp.path().join("moved");
+
+    let broker = LocalPolicyBroker::new(LocalPolicyConfig::new(vec![temp.path().to_path_buf()]));
+    broker.set_synchronized_policy(Some(SynchronizedDevicePolicy {
+        device_id: "Leno".into(),
+        owner_account_id: "account-a".into(),
+        owner_principal_id: "human:owner".into(),
+        revision: 2,
+        updated_at_ms: 0,
+        updated_by: "human:owner".into(),
+        reason: "test".into(),
+        emergency_lockdown: false,
+        owner_policy: PrincipalPermissionSet {
+            principal_id: "human:owner".into(),
+            role: PrincipalRole::Owner,
+            profile_id: "custom".into(),
+            universal_permissions: true,
+            allowed_families: ToolFamily::all_set(),
+            denied_families: BTreeSet::new(),
+            allowed_capabilities: BTreeSet::new(),
+            denied_capabilities: BTreeSet::new(),
+            allowed_roots: vec![temp.path().to_path_buf()],
+            denied_roots: vec![secrets.clone()],
+            filesystem_rules: vec![
+                FilesystemRootRule {
+                    path: temp.path().to_path_buf(),
+                    access: FilesystemAccess::ReadWrite,
+                },
+                FilesystemRootRule {
+                    path: secrets.clone(),
+                    access: FilesystemAccess::Denied,
+                },
+            ],
+            filesystem_mode: FilesystemMode::Restricted,
+            allow_destructive: true,
+        },
+        operator_policies: std::collections::BTreeMap::new(),
+    }));
+    let provider = FilesystemProvider::with_policy(std::sync::Arc::new(broker));
+    let mut inv = invocation(
+        "filesystem.move",
+        json!({ "source": data, "destination": dest }),
+    );
+    inv.principal_id = Some("human:owner".into());
+    let error = provider.execute(&inv).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert!(
+        secrets.join("key.txt").exists(),
+        "protected content must not move"
+    );
+}
